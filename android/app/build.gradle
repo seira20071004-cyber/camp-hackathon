@@ -1,0 +1,33 @@
+plugins {
+    id 'com.android.application'
+}
+
+def serverUrl = providers.gradleProperty('campFocusUrl').orElse('http://10.0.2.2:3000').get()
+def endpoint = new URI(serverUrl)
+if (!(endpoint.scheme in ['http', 'https']) || !endpoint.host ||
+    endpoint.userInfo || endpoint.query || endpoint.fragment || !(endpoint.path in ['', '/'])) {
+    throw new GradleException('campFocusUrl must be a server origin such as https://focus.example.com')
+}
+
+android {
+    namespace 'jp.camphackathon.focus'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'jp.camphackathon.focus'
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName '0.1.0'
+        buildConfigField 'String', 'SERVER_URL', '"' + endpoint.toASCIIString() + '"'
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

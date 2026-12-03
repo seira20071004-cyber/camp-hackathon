@@ -1,0 +1,6 @@
+.DS_Store
+.room-data*
+android/.gradle/
+android/.idea/
+android/local.properties
+android/**/build/
