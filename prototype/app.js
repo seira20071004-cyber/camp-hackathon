@@ -13,7 +13,7 @@
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js';
 import { getAuth, signInAnonymously, onAuthStateChanged, connectAuthEmulator } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js';
 import {
-  getFirestore, doc, collection, getDoc, getDocFromServer, setDoc, updateDoc, deleteDoc,
+  getFirestore, doc, collection, getDoc, setDoc, updateDoc, deleteDoc,
   onSnapshot, runTransaction, serverTimestamp, arrayUnion, arrayRemove, connectFirestoreEmulator,
 } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js';
 import { firebaseConfig } from './firebase-config.js';
@@ -253,13 +253,19 @@ function syncGroupListeners() {
   }
 }
 
+// サーバーにある最新の内容を読む。getDoc や getDocFromServer は、見張っている文書だと
+// 書き込み直後に手元の仮の内容（時刻が空）を返すことがあるので、トランザクションで読む
+function readFresh(ref) {
+  return runTransaction(db, async tx => (await tx.get(ref)).data());
+}
+
 // サーバーの時計とこのスマホの時計のずれを測る（全員のタイマーを同じ時刻に合わせるため）
 async function measureOffset() {
   const ref = userRef(state.uid);
   const before = Date.now();
   await updateDoc(ref, { ping: serverTimestamp() });
   const after = Date.now();
-  const ping = (await getDocFromServer(ref)).data()?.ping;
+  const ping = (await readFresh(ref))?.ping;
   if (!ping) throw new Error('サーバーの時刻を読めませんでした');
   state.offset = ping.toMillis() - (before + after) / 2;
 }
@@ -570,7 +576,7 @@ async function moveGroup(group, fromPhase, update) {
     });
   } catch (error) {
     // ほぼ同時に押して負けた側は、ルールに拒否される。もう進んでいるならエラーではない
-    if (error.code !== 'permission-denied' || notMoved((await getDocFromServer(ref)).data())) throw error;
+    if (error.code !== 'permission-denied' || notMoved(await readFresh(ref))) throw error;
   }
 }
 
