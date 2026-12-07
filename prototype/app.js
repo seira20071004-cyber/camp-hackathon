@@ -11,10 +11,10 @@
 //   groups/{招待キー}/members/{uid}   メンバーごとの名前・準備OK・離脱状態
 
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js';
-import { getAuth, signInAnonymously, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js';
+import { getAuth, signInAnonymously, onAuthStateChanged, connectAuthEmulator } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js';
 import {
-  getFirestore, doc, collection, getDoc, setDoc, updateDoc, deleteDoc,
-  onSnapshot, runTransaction, serverTimestamp, arrayUnion, arrayRemove,
+  getFirestore, doc, collection, getDoc, getDocFromServer, setDoc, updateDoc, deleteDoc,
+  onSnapshot, runTransaction, serverTimestamp, arrayUnion, arrayRemove, connectFirestoreEmulator,
 } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js';
 import { firebaseConfig } from './firebase-config.js';
 
@@ -25,10 +25,21 @@ const app = testUser ? initializeApp(firebaseConfig, `test-${testUser}`) : initi
 const auth = getAuth(app);
 const db = getFirestore(app);
 
+// PCで ?emu=1 を付けると、本物のデータに触らずエミュレーターで試せる
+if (location.hostname === 'localhost' && params.has('emu')) {
+  connectAuthEmulator(auth, 'http://127.0.0.1:9099', { disableWarnings: true });
+  connectFirestoreEmulator(db, '127.0.0.1', 8080);
+}
+
 const COUNTDOWN_MS = 3000;
 const KEY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const PRESETS = [25, 30, 60];
 const GRACES = [0, 3, 5, 10];
+const HEARTBEAT_MS = 20_000;          // 集中中に「見ています」を書き込む間隔
+const LOST_MS = 45_000;               // これだけ「見ています」が途切れたら離脱とみなす（1回届かなくてもセーフ）
+const GRACE_MARGIN_MS = 1000;         // 通信の遅れで、猶予内に戻った人をアウトにしないための余裕
+const WAIT_LIMIT_MS = 5 * 60_000;     // 離脱した人がこれより後に戻ったら、再スタートせず募集画面に戻す
+const OUTSIDER_DELAY_MS = 8000;       // 参加者がだれもいないとき、ほかのメンバーが片付けるまでの時間
 
 const state = {
   uid: null,
@@ -38,19 +49,25 @@ const state = {
   members: [],
   offset: 0,              // サーバー時刻 - このスマホの時刻（ミリ秒）
   sheet: null,            // 右下の＋で開くメニュー: 'menu' | 'create' | 'join'
-  hidden: null,           // 集中中に画面を離れた時刻 { at, round, groupId }
-  triggeredRound: null,   // 同じラウンドで何度もリセットを書き込まないため
-  finishingRound: null,
+  hidden: null,           // 集中中に画面を離れた記録 { at, backAt, round, groupId }
+  judging: false,         // 離脱・完走の判定を書き込んでいる最中か
+  nextJudgeAt: 0,
+  lastBeat: 0,
+  clockReady: false,      // サーバーとの時計合わせが終わったか
   shownViolation: null,
+  pendingBanner: null,    // 画面を離れている間に出すはずだった警告
+  testOpen: false,        // 「テスト用の設定」を開いているか
   wakeLock: null,
   wakeLockPending: false,
   wakeLockFailed: false,
   error: '',
-  busy: false,
+  busy: null,             // 通信中の操作（なければ null）
 };
 const groupListeners = new Map();
 let membersListener = null;
 let lastView = '';
+let lastHtml = '';
+let composing = false;    // 日本語の変換中か
 
 // ---------- 小さな道具 ----------
 
@@ -80,11 +97,11 @@ function times(group) {
   return { start, end: start + group.durationMin * 60_000 };
 }
 
-// 'lobby' 募集中 / 'countdown' 開始直前 / 'running' 集中中 / 'done' 終わった
+// 'lobby' 募集中 / 'countdown' 開始直前 / 'running' 集中中 / 'waiting' 離脱した人を待っている / 'done' 終わった
 function stageOf(group) {
   if (!group) return 'none';
   if (group.phase === 'lobby' || !group.startedAt) return 'lobby';
-  if (group.phase === 'done') return 'done';
+  if (group.phase === 'waiting' || group.phase === 'done') return group.phase;
   const { start, end } = times(group);
   const now = serverNow();
   if (now < start) return 'countdown';
@@ -92,12 +109,16 @@ function stageOf(group) {
   return 'done';
 }
 
-// 自分が参加している集中が進行中か（カウントダウン中も含む）
-function focusActive() {
+const ONGOING = ['countdown', 'running', 'waiting'];
+
+// 自分が参加しているセットが進行中か（カウントダウン中と、離脱した人を待っている間も含む）
+function sessionActive() {
   const group = currentGroup();
-  const stage = stageOf(group);
-  return isParticipant(group) && group.phase === 'focus' && (stage === 'countdown' || stage === 'running');
+  return isParticipant(group) && ONGOING.includes(stageOf(group));
 }
+
+// いま集中しているか（待っている間は含まない）
+const focusActive = () => sessionActive() && currentGroup().phase === 'focus';
 
 function settingsSummary(group) {
   return [
@@ -110,6 +131,11 @@ function settingsSummary(group) {
 
 let bannerTimer;
 function showBanner(text, kind = 'warn') {
+  if (document.hidden) {
+    // 見ていない間に消えてしまわないよう、戻ってきたときに出す
+    state.pendingBanner = [text, kind];
+    return;
+  }
   const banner = document.getElementById('banner');
   banner.textContent = text;
   banner.className = `banner ${kind === 'info' ? 'info' : ''}`;
@@ -128,7 +154,7 @@ function applyHash() {
   const id = new URLSearchParams(location.hash.slice(1)).get('g');
   const next = id && state.profile?.groupIds.includes(id) ? id : null;
   // 集中中は、アプリの中でも一覧に戻れない
-  if (state.groupId && next !== state.groupId && focusActive()) {
+  if (state.groupId && next !== state.groupId && sessionActive()) {
     location.hash = `#g=${state.groupId}`;
     showBanner('集中中はグループから出られません');
     return;
@@ -153,6 +179,36 @@ function applyHash() {
 }
 window.addEventListener('hashchange', applyHash);
 
+// 準備OKを押したまま一覧や別のグループを見ていても、始まったらその画面に移る
+function openOngoingSession() {
+  if (sessionActive()) return;
+  for (const group of state.groups.values()) {
+    if (group.id !== state.groupId && isParticipant(group) && ONGOING.includes(stageOf(group))) {
+      openGroup(group.id);
+      return;
+    }
+  }
+}
+
+// 参加し終わった招待リンクの ?join=... をURLから消す（再読み込みで参加画面が出ないように）
+function clearInvite() {
+  if (!params.has('join')) return;
+  params.delete('join');
+  const query = params.toString();
+  history.replaceState(null, '', location.pathname + (query ? `?${query}` : '') + location.hash);
+}
+
+function openInvite() {
+  const invited = (params.get('join') || '').toUpperCase();
+  if (!invited) return;
+  if (state.profile.groupIds.includes(invited)) {
+    clearInvite();
+    openGroup(invited);
+  } else {
+    state.sheet = 'join';
+  }
+}
+
 // ---------- プロフィールとグループ一覧 ----------
 
 function listenProfile() {
@@ -160,9 +216,15 @@ function listenProfile() {
     state.profile = snap.exists() ? { groupIds: [], ...snap.data() } : null;
     syncGroupListeners();
     applyHash();
+    if (state.profile && !clockStarted) {
+      clockStarted = true;
+      syncClock();
+      openInvite();
+    }
     render();
   }, onListenError);
 }
+let clockStarted = false;
 
 function syncGroupListeners() {
   const wanted = new Set(state.profile?.groupIds ?? []);
@@ -184,6 +246,7 @@ function syncGroupListeners() {
           noticeViolation();
           syncWakeLock();
         }
+        if (state.clockReady) openOngoingSession();
       }
       render();
     }, onListenError));
@@ -196,8 +259,23 @@ async function measureOffset() {
   const before = Date.now();
   await updateDoc(ref, { ping: serverTimestamp() });
   const after = Date.now();
-  const ping = (await getDoc(ref)).data()?.ping;
-  if (ping) state.offset = ping.toMillis() - (before + after) / 2;
+  const ping = (await getDocFromServer(ref)).data()?.ping;
+  if (!ping) throw new Error('サーバーの時刻を読めませんでした');
+  state.offset = ping.toMillis() - (before + after) / 2;
+}
+
+// 時計が合うまでは離脱や完走の判定をしない。失敗したら間をあけてやり直す
+async function syncClock() {
+  for (let wait = 2000; !state.clockReady; wait = Math.min(wait * 2, 30_000)) {
+    try {
+      await measureOffset();
+      state.clockReady = true;
+      openOngoingSession();
+    } catch (error) {
+      console.warn('時計合わせをやり直します', error);
+      await new Promise(resolve => setTimeout(resolve, wait));
+    }
+  }
 }
 
 function randomKey() {
@@ -237,17 +315,18 @@ async function joinGroup(id) {
   const mine = await getDoc(memberRef(id, state.uid));
   if (!mine.exists()) {
     await setDoc(memberRef(id, state.uid), {
-      name: state.profile.name, joinedAt: serverTimestamp(), readyRound: -1, awayRound: -1, awaySince: null,
+      name: state.profile.name, joinedAt: serverTimestamp(), readyRound: -1, awayRound: -1, awaySince: null, lastSeen: null,
     });
   }
   await updateDoc(userRef(state.uid), { groupIds: arrayUnion(id) });
   state.sheet = null;
+  clearInvite();
   openGroup(id);
 }
 
 async function leaveGroup() {
   const id = state.groupId;
-  if (focusActive()) throw new UserError('集中中はグループから出られません。');
+  if (sessionActive()) throw new UserError('集中中はグループから出られません。');
   // 先に画面を閉じて、メンバー一覧の読み取りを止めてから抜ける
   openGroup(null);
   applyHash();
@@ -262,66 +341,175 @@ function onListenError(error) {
 }
 
 // ---------- 離脱検知と連帯責任リセット ----------
+//
+// 離脱は2つの方法で見つける。
+//   1. 画面を離れた瞬間に、本人のスマホが「離脱中」を書き込む（すぐ伝わる）
+//   2. 集中中は全員が20秒ごとに「見ています」を書き込み、45秒途切れたら離脱とみなす
+//      （アプリを強制終了したときや、1の書き込みが届かなかったときのため）
+
+const hiddenKey = `rentai:${testUser || 'main'}:hidden`;
+
+// 離れた記録はスマホにも残す。裏にいる間にページが読み込み直されても、戻ったときに判定できる
+function saveHidden(record) {
+  state.hidden = record;
+  try {
+    if (record) localStorage.setItem(hiddenKey, JSON.stringify(record));
+    else localStorage.removeItem(hiddenKey);
+  } catch { /* 保存できなくても動く */ }
+}
+
+function restoreHidden() {
+  try {
+    const record = JSON.parse(localStorage.getItem(hiddenKey));
+    if (record) state.hidden = { ...record, backAt: document.hidden ? null : Date.now() };
+  } catch { /* 記録がなければ何もしない */ }
+}
 
 document.addEventListener('visibilitychange', () => {
-  const group = currentGroup();
   if (document.hidden) {
-    // 画面を離れた。すぐに「離脱中」を書き込み、ほかのメンバーに知らせる
-    if (focusActive()) {
-      state.hidden = { at: Date.now(), round: group.round, groupId: group.id };
+    if (sessionActive()) {
+      const group = currentGroup();
+      // まだ判定が終わっていない前の離脱があれば、そちらを残す
+      if (!(state.hidden?.groupId === group.id && state.hidden.round === group.round)) {
+        saveHidden({ at: Date.now(), backAt: null, round: group.round, groupId: group.id });
+      }
       updateDoc(memberRef(group.id, state.uid), { awayRound: group.round, awaySince: serverTimestamp() })
         .catch(console.error);
     }
     return;
   }
-  // 戻ってきた
+  if (state.hidden) state.hidden.backAt ??= Date.now();
+  if (state.pendingBanner) {
+    const banner = state.pendingBanner;
+    state.pendingBanner = null;
+    showBanner(...banner);
+  }
   state.wakeLockFailed = false;
   syncWakeLock();
-  const away = state.hidden;
-  state.hidden = null;
-  if (away && group?.id === away.groupId && group.phase === 'focus' && group.round === away.round) {
-    if (Date.now() - away.at > group.graceSec * 1000) {
-      triggerReset(group.id, away.round, state.uid, state.profile.name);
-    } else {
-      // 猶予の時間内に戻ったのでセーフ
-      updateDoc(memberRef(group.id, state.uid), { awaySince: null }).catch(console.error);
-    }
-  }
   render();
 });
 
-// ほかの参加者が猶予を超えて離れていないか、画面を開いている参加者全員で見張る
-function checkViolations() {
+// 戻ってきた自分がアウトなら true。セーフなら「離脱中」を消す
+function iWasAway(group) {
+  const away = state.hidden;
+  if (!away || away.groupId !== group.id) return false;
+  if (group.phase === 'focus' && group.round === away.round) {
+    const end = times(group).end - state.offset;
+    if (Math.min(away.backAt ?? Date.now(), end) - away.at > group.graceSec * 1000) return true;
+  }
+  saveHidden(null);
+  if (group.round === away.round) {
+    updateDoc(memberRef(group.id, state.uid), { awaySince: null }).catch(console.error);
+  }
+  return false;
+}
+
+// 参加者の中から、離脱した人を1人探す。終了時刻を過ぎていたら、終了時刻の時点で判定する
+function findViolator(group, members) {
+  const { start, end } = times(group);
+  const until = Math.min(serverNow(), end);
+  const grace = group.graceSec ? group.graceSec * 1000 + GRACE_MARGIN_MS : 0;
+  for (const uid of group.participants) {
+    const m = members.find(member => member.uid === uid);
+    if (!m) return { uid, name: 'だれか', reason: 'lost', gone: true }; // グループを抜けた
+    const away = uid !== state.uid && m.awayRound === group.round && m.awaySince;
+    if (away && until - m.awaySince.toMillis() > grace) return { uid, name: m.name, reason: 'away' };
+    if (until - Math.max(start, m.lastSeen?.toMillis() ?? 0) > LOST_MS) return { uid, name: m.name, reason: 'lost' };
+  }
+  return null;
+}
+
+// 画面を開いている人が見張り、離脱か終了に気づいたら判定する
+function patrol() {
   const group = currentGroup();
-  if (!focusActive() || state.triggeredRound === group.round) return;
-  for (const m of state.members) {
-    if (m.uid === state.uid || !group.participants.includes(m.uid)) continue;
-    if (m.awayRound !== group.round || !m.awaySince) continue;
-    if (serverNow() - m.awaySince.toMillis() > group.graceSec * 1000) {
-      triggerReset(group.id, group.round, m.uid, m.name);
-      return;
-    }
+  if (!group || document.hidden || !state.clockReady || state.judging || Date.now() < state.nextJudgeAt) return;
+  const selfAway = iWasAway(group);
+  if (group.phase === 'waiting' && group.lastViolation?.uid === state.uid) {
+    settle(() => resumeAfterReturn(group));
+    return;
+  }
+  if (group.phase !== 'focus' || !group.startedAt || !state.members.length) return;
+
+  const late = serverNow() - times(group).end;
+  if (!isParticipant(group)) {
+    if (late > OUTSIDER_DELAY_MS) settle(() => judge(group, false));
+    return;
+  }
+  // 終了時は全員が同時に書き込まないよう、1秒ずつずらす（先頭の人がいなければ次の人が書く）
+  const myTurn = late > 1000 * (1 + group.participants.indexOf(state.uid));
+  if (selfAway || myTurn || (late < 0 && findViolator(group, state.members))) {
+    settle(() => judge(group, selfAway));
   }
 }
 
-// リセットを書き込む。何人かが同時に書いても1回だけになるようトランザクションを使う
-async function triggerReset(groupId, round, uid, name) {
-  if (state.triggeredRound === round) return;
-  state.triggeredRound = round;
+async function settle(work) {
+  state.judging = true;
+  let settled = false;
   try {
-    await runTransaction(db, async tx => {
-      const ref = groupRef(groupId);
-      const group = (await tx.get(ref)).data();
-      if (!group || group.phase !== 'focus' || group.round !== round) return;
-      const update = { round: round + 1, lastViolation: { uid, name: name || 'だれか', round } };
-      if (group.resetMode === 'restart') update.startedAt = serverTimestamp();
-      else update.phase = 'lobby';
-      tx.update(ref, update);
-    });
+    settled = await work();
   } catch (error) {
     console.error(error);
-    state.triggeredRound = null;
   }
+  state.judging = false;
+  state.nextJudgeAt = Date.now() + (settled ? 1000 : 3000);
+}
+
+// 最新の記録を読み直してから、リセットか完走を書き込む。
+// 手元の情報が古いだけで他の人をアウトにしないためと、何人かが同時に書いても1回だけにするため。
+async function judge(group, selfAway) {
+  const settled = await runTransaction(db, async tx => {
+    const ref = groupRef(group.id);
+    const latest = (await tx.get(ref)).data();
+    if (!latest || latest.phase !== 'focus' || latest.round !== group.round) return true;
+    const docs = await Promise.all(latest.participants.map(uid => tx.get(memberRef(group.id, uid))));
+    const members = docs.filter(d => d.exists()).map(d => ({ uid: d.id, ...d.data() }));
+    const ended = serverNow() >= times(latest).end;
+
+    const violator = selfAway
+      ? { uid: state.uid, name: state.profile.name, reason: 'away' }
+      : findViolator(latest, members);
+    if (violator) {
+      const { uid, name, reason } = violator;
+      const update = {
+        round: latest.round + 1,
+        lastViolation: { uid, name, round: latest.round, reason, at: serverTimestamp() },
+      };
+      if (ended || violator.gone || latest.resetMode === 'lobby') update.phase = 'lobby';
+      else if (uid === state.uid) update.startedAt = serverTimestamp(); // もう戻っているので、すぐ最初から
+      else update.phase = 'waiting';
+      tx.update(ref, update);
+      return true;
+    }
+    if (!ended) return false;
+    tx.update(ref, {
+      phase: 'done',
+      totalMinutes: latest.totalMinutes + latest.durationMin,
+      sessionCount: latest.sessionCount + 1,
+      lastResult: { round: latest.round, minutes: latest.durationMin, names: members.map(m => m.name) },
+    });
+    return true;
+  });
+  if (selfAway) saveHidden(null);
+  return settled;
+}
+
+// 離脱した本人が戻ってきたので、全員のタイマーを最初から始める
+async function resumeAfterReturn(group) {
+  await runTransaction(db, async tx => {
+    const ref = groupRef(group.id);
+    const latest = (await tx.get(ref)).data();
+    if (latest?.phase !== 'waiting' || latest.lastViolation.uid !== state.uid) return;
+    const waited = serverNow() - latest.lastViolation.at.toMillis();
+    tx.update(ref, waited > WAIT_LIMIT_MS ? { phase: 'lobby' } : { phase: 'focus', startedAt: serverTimestamp() });
+  });
+  return true;
+}
+
+function heartbeat() {
+  if (!focusActive() || document.hidden || state.hidden || state.judging) return;
+  if (Date.now() - state.lastBeat < HEARTBEAT_MS) return;
+  state.lastBeat = Date.now();
+  updateDoc(memberRef(state.groupId, state.uid), { lastSeen: serverTimestamp() }).catch(console.warn);
 }
 
 function noticeViolation() {
@@ -333,42 +521,22 @@ function noticeViolation() {
   }
   if (!v || v.round === state.shownViolation) return;
   state.shownViolation = v.round;
-  const who = v.uid === state.uid ? 'あなた' : withHonorific(v.name);
-  const next = group.phase === 'focus' ? 'タイマーを最初からやり直します' : '準備OK画面に戻ります';
-  showBanner(`⚠ ${who}が画面を離れました。${next}。`);
+  const mine = v.uid === state.uid;
+  const what = v.reason === 'lost'
+    ? (mine ? 'あなたの通信が途切れました' : `${withHonorific(v.name)}と通信できなくなりました`)
+    : `${mine ? 'あなた' : withHonorific(v.name)}が画面を離れました`;
+  const next = {
+    focus: 'タイマーを最初からやり直します',
+    waiting: '戻ってきたら最初からやり直します',
+  }[group.phase] ?? '準備OK画面に戻ります';
+  showBanner(`⚠ ${what}。${next}。`);
   navigator.vibrate?.([200, 100, 200]);
-}
-
-// 時間になったら完走を記録し、グループの合計勉強時間に足す
-async function checkFinish() {
-  const group = currentGroup();
-  if (!group || group.phase !== 'focus' || !isParticipant(group)) return;
-  if (state.finishingRound === group.round || serverNow() < times(group).end + 1000) return;
-  const round = group.round;
-  state.finishingRound = round;
-  try {
-    await runTransaction(db, async tx => {
-      const ref = groupRef(group.id);
-      const latest = (await tx.get(ref)).data();
-      if (!latest || latest.phase !== 'focus' || latest.round !== round) return;
-      const names = state.members.filter(m => latest.participants.includes(m.uid)).map(m => m.name);
-      tx.update(ref, {
-        phase: 'done',
-        totalMinutes: latest.totalMinutes + latest.durationMin,
-        sessionCount: latest.sessionCount + 1,
-        lastResult: { round, minutes: latest.durationMin, names },
-      });
-    });
-  } catch (error) {
-    console.error(error);
-    state.finishingRound = null;
-  }
 }
 
 // ---------- スリープ防止（Wake Lock） ----------
 
 async function syncWakeLock() {
-  const want = focusActive() && !document.hidden;
+  const want = sessionActive() && !document.hidden;
   if (want && !state.wakeLock && !state.wakeLockPending && !state.wakeLockFailed) {
     if (!('wakeLock' in navigator)) { state.wakeLockFailed = true; return; }
     state.wakeLockPending = true;
@@ -392,6 +560,20 @@ async function syncWakeLock() {
 
 const value = id => document.getElementById(id)?.value.trim() ?? '';
 
+// ほかの人が先に押していたら何もしない（2人が同時に押しても、1回だけ進む）
+async function moveGroup(group, fromPhase, update) {
+  const ref = groupRef(group.id);
+  const notMoved = latest => latest?.phase === fromPhase && latest.round === group.round;
+  try {
+    await runTransaction(db, async tx => {
+      if (notMoved((await tx.get(ref)).data())) tx.update(ref, update);
+    });
+  } catch (error) {
+    // ほぼ同時に押して負けた側は、ルールに拒否される。もう進んでいるならエラーではない
+    if (error.code !== 'permission-denied' || notMoved((await getDocFromServer(ref)).data())) throw error;
+  }
+}
+
 const actions = {
   async saveName() {
     const name = value('name').slice(0, 20);
@@ -402,7 +584,6 @@ const actions = {
       await Promise.all(state.profile.groupIds.map(id => updateDoc(memberRef(id, state.uid), { name }).catch(() => {})));
     } else {
       await setDoc(userRef(state.uid), { name, groupIds: [], ping: null });
-      await measureOffset();
     }
     // 招待リンクから来た人は、名前を決めたらそのまま参加の画面へ
     state.sheet = isNew && params.get('join') ? 'join' : null;
@@ -435,13 +616,16 @@ const actions = {
     const group = currentGroup();
     const participants = state.members.filter(m => isReady(m)).map(m => m.uid);
     if (!participants.includes(state.uid)) throw new UserError('先に「準備OK」を押してください。');
-    await updateDoc(groupRef(group.id), {
+    await moveGroup(group, 'lobby', {
       phase: 'focus', startedAt: serverTimestamp(), participants, lastViolation: null,
     });
   },
   async again() {
     const group = currentGroup();
-    await updateDoc(groupRef(group.id), { phase: 'lobby', round: group.round + 1 });
+    await moveGroup(group, 'done', { phase: 'lobby', round: group.round + 1 });
+  },
+  async stopWaiting() {
+    await moveGroup(currentGroup(), 'waiting', { phase: 'lobby' });
   },
   async leave() {
     if (!confirm('このグループから抜けますか？')) return;
@@ -469,9 +653,25 @@ const actions = {
   },
 };
 
+// 通信しないボタン。電波が悪くて前の操作が終わらないときも、すぐ動かす
+const LOCAL_ACTIONS = ['sheet', 'open', 'back'];
+let queued = null;        // 前の操作の通信中に押されたボタン（最後の1つだけ）
+
+// 通信中に押されたボタンは、終わってから動かす。同じボタンの連打は1回と数える
 async function run(action, element) {
-  if (state.busy || !actions[action]) return;
-  state.busy = true;
+  if (!actions[action]) return;
+  if (LOCAL_ACTIONS.includes(action)) {
+    queued = null;
+    actions[action](element);
+    render();
+    return;
+  }
+  const key = JSON.stringify([action, { ...element?.dataset }, element?.value]);
+  if (state.busy) {
+    if (key !== state.busy) queued = { action, element, groupId: state.groupId };
+    return;
+  }
+  state.busy = key;
   state.error = '';
   try {
     await actions[action](element);
@@ -479,9 +679,12 @@ async function run(action, element) {
     console.error(error);
     state.error = error instanceof UserError ? error.message : `エラー（${error.code || error.message}）`;
   } finally {
-    state.busy = false;
+    state.busy = null;
     render();
   }
+  const next = queued;
+  queued = null;
+  if (next && next.groupId === state.groupId) run(next.action, next.element);
 }
 
 document.addEventListener('click', event => {
@@ -491,6 +694,16 @@ document.addEventListener('click', event => {
 document.addEventListener('change', event => {
   const input = event.target.closest('[data-setting]');
   if (input) run('setting', input);
+});
+// 「テスト用の設定」を開いたかどうかを覚えておく（toggle は親に伝わらないので capture で受ける）
+document.addEventListener('toggle', event => {
+  if (event.target.matches?.('.test-settings')) state.testOpen = event.target.open;
+}, true);
+// 日本語の変換中に画面を書き換えると文字が壊れるので、終わるまで待つ
+document.addEventListener('compositionstart', () => { composing = true; });
+document.addEventListener('compositionend', () => {
+  composing = false;
+  setTimeout(render);
 });
 document.addEventListener('submit', event => {
   event.preventDefault();
@@ -502,10 +715,13 @@ document.addEventListener('submit', event => {
 
 function viewKey() {
   return [state.profile === undefined ? 'loading' : state.profile ? 'ok' : 'new',
-    state.groupId, stageOf(currentGroup()), state.sheet].join(':');
+    state.groupId, stageOf(currentGroup()), state.sheet,
+    state.groupId ? '' : [...state.groups.values()].map(stageOf).join()].join(':');
 }
 
 function render() {
+  if (composing && viewKey() === lastView) return;
+  composing = false;
   lastView = viewKey();
   const root = document.getElementById('app');
   // 入力中の欄があれば、書き換えたあとも入力を続けられるように覚えておく
@@ -523,9 +739,13 @@ function render() {
     const stage = stageOf(currentGroup());
     html = stage === 'lobby' ? lobbyView()
       : stage === 'done' ? resultView()
+      : stage === 'waiting' ? waitingView()
       : focusView();
   }
-  root.innerHTML = html + debugView();
+  html += debugView();
+  if (html === lastHtml) return; // 見た目が変わらないなら書き換えない
+  lastHtml = html;
+  root.innerHTML = html;
 
   if (keep) {
     const input = document.getElementById(keep.id);
@@ -564,7 +784,7 @@ function homeView() {
           <span class="group-name">${escapeHtml(group.name)}</span>
           <span class="group-meta">
             合計 ${formatTotal(group.totalMinutes)}・${group.sessionCount}回
-            ${group.phase === 'focus' ? '<span class="chip live">集中中</span>' : ''}
+            ${ONGOING.includes(stageOf(group)) ? '<span class="chip live">集中中</span>' : ''}
           </span>
         </button>`).join('')
     : '<p class="empty">まだグループがありません。<br>右下の＋から作るか、招待キーで参加しましょう。</p>';
@@ -661,7 +881,7 @@ function lobbyView() {
                   data-action="showTimer" data-value="${on}">${on ? 'あり' : 'なし'}</button>`).join('')}
       </div>
 
-      <details class="test-settings">
+      <details class="test-settings" ${state.testOpen ? 'open' : ''}>
         <summary>テスト用の設定</summary>
         <div class="settings">
           <div>
@@ -719,18 +939,33 @@ function focusView() {
     </section>`;
 }
 
+function waitingView() {
+  const group = currentGroup();
+  const v = group.lastViolation;
+  const mine = v.uid === state.uid;
+  return `
+    ${groupHeader(group, { canLeave: !isParticipant(group) })}
+    <section class="focus">
+      <p class="label">一時停止中</p>
+      <p class="timer quiet">${mine ? '再開しています…' : `${escapeHtml(withHonorific(v.name))}を待っています`}</p>
+      <p class="hint">${mine ? '' : '戻ってきたら、全員のタイマーが最初から始まります。'}</p>
+      <button class="secondary" data-action="stopWaiting">待たずに準備OK画面へ戻る</button>
+      ${errorView()}
+    </section>`;
+}
+
 function resultView() {
   const group = currentGroup();
   const result = group.phase === 'done' ? group.lastResult : null;
   return `
     ${groupHeader(group, { canLeave: true })}
     <section class="focus">
-      <p class="label">おつかれさま！</p>
-      <p class="timer">完走！</p>
+      <p class="label">${result ? 'おつかれさま！' : '時間になりました'}</p>
+      <p class="timer ${result ? '' : 'quiet'}">${result ? '完走！' : '結果を確認中…'}</p>
       <div class="card result">
         ${result ? `
           <p><strong>${result.minutes}分</strong> 集中しました</p>
-          <p class="hint">参加: ${result.names.map(escapeHtml).join('、')}</p>` : '<p class="hint">記録しています…</p>'}
+          <p class="hint">参加: ${result.names.map(name => escapeHtml(name)).join('、')}</p>` : '<p class="hint">全員が最後まで集中できたか確認しています。</p>'}
         <p>グループの合計 <strong>${formatTotal(group.totalMinutes)}</strong>（${group.sessionCount}回）</p>
       </div>
       <button data-action="again" ${group.phase === 'done' ? '' : 'disabled'}>もう一回（準備OK画面へ）</button>
@@ -778,8 +1013,8 @@ function updateClock() {
 setInterval(() => {
   if (viewKey() !== lastView) render();
   else updateClock();
-  checkViolations();
-  checkFinish();
+  patrol();
+  heartbeat();
   syncWakeLock();
 }, 250);
 
@@ -796,12 +1031,9 @@ onAuthStateChanged(auth, async user => {
     }
     return;
   }
+  if (state.uid === user.uid) return;
   state.uid = user.uid;
+  restoreHidden();
   listenProfile();
-  if ((await getDoc(userRef(state.uid))).exists()) {
-    measureOffset().catch(console.warn);
-    // 招待リンクから来たら、参加の画面を開いておく
-    if (params.get('join')) state.sheet = 'join';
-  }
   render();
 });

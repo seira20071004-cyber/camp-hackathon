@@ -3,9 +3,9 @@ rules_version = '2';
 // だれが何を読み書きできるかの決まり。
 // - ログイン（匿名）していない人は何もできない
 // - 自分のプロフィール（名前・入っているグループ）は自分だけが読み書きできる
-// - グループの中身はメンバーだけが見られる。招待キーを知っていればグループ名だけ確認できる
-// - 集中中は参加者を増やせない（飛び入り禁止）
-// - 合計勉強時間は、最後まで終わったセットの分だけ増やせる
+// - メンバー一覧はメンバーだけが見られる
+// - 招待キーを知っている人は、参加する前でもグループの情報（名前・合計時間・前回の参加者名）を読める
+// - グループの状態は、決まった順番でしか変えられない（下の validStep を参照）
 service cloud.firestore {
   match /databases/{database}/documents {
 
@@ -17,6 +17,10 @@ service cloud.firestore {
       return name is string && name.size() >= 1 && name.size() <= max;
     }
 
+    function isMember(code) {
+      return exists(/databases/$(database)/documents/groups/$(code)/members/$(request.auth.uid));
+    }
+
     match /users/{uid} {
       allow read, delete: if signedIn() && request.auth.uid == uid;
       allow create, update: if signedIn() && request.auth.uid == uid
@@ -24,26 +28,6 @@ service cloud.firestore {
         && validName(request.resource.data.name, 20)
         && request.resource.data.groupIds is list
         && request.resource.data.groupIds.size() <= 50;
-    }
-
-    function isMember(code) {
-      return exists(/databases/$(database)/documents/groups/$(code)/members/$(request.auth.uid));
-    }
-
-    function validGroup(d) {
-      return d.keys().hasOnly(['name', 'ownerUid', 'createdAt', 'phase', 'round', 'durationMin',
-                               'graceSec', 'resetMode', 'showTimer', 'startedAt', 'participants',
-                               'lastViolation', 'totalMinutes', 'sessionCount', 'lastResult'])
-        && validName(d.name, 30)
-        && d.phase in ['lobby', 'focus', 'done']
-        && d.round is int && d.round >= 0
-        && d.durationMin is int && d.durationMin >= 1 && d.durationMin <= 180
-        && d.graceSec in [0, 3, 5, 10]
-        && d.resetMode in ['restart', 'lobby']
-        && d.showTimer is bool
-        && d.participants is list && d.participants.size() <= 50
-        && d.totalMinutes is int
-        && d.sessionCount is int;
     }
 
     match /groups/{code} {
@@ -54,6 +38,9 @@ service cloud.firestore {
         && request.resource.data.ownerUid == request.auth.uid
         && request.resource.data.phase == 'lobby'
         && request.resource.data.round == 0
+        && request.resource.data.startedAt == null
+        && request.resource.data.lastViolation == null
+        && request.resource.data.lastResult == null
         && request.resource.data.participants.size() == 0
         && request.resource.data.totalMinutes == 0
         && request.resource.data.sessionCount == 0;
@@ -61,41 +48,150 @@ service cloud.firestore {
       allow update: if signedIn()
         && isMember(code)
         && validGroup(request.resource.data)
-        && request.resource.data.ownerUid == resource.data.ownerUid
-        && participantsLocked()
-        && totalsOk();
+        && validStep(resource.data, request.resource.data,
+                     request.resource.data.diff(resource.data).affectedKeys());
 
       allow delete: if signedIn() && request.auth.uid == resource.data.ownerUid;
 
-      // 参加者を決められるのは「スタートした瞬間」だけ
-      function participantsLocked() {
-        return request.resource.data.participants == resource.data.participants
-          || (resource.data.phase != 'focus' && request.resource.data.phase == 'focus');
+      function validGroup(d) {
+        return d.keys().hasOnly(['name', 'ownerUid', 'createdAt', 'phase', 'round', 'durationMin',
+                                 'graceSec', 'resetMode', 'showTimer', 'startedAt', 'participants',
+                                 'lastViolation', 'totalMinutes', 'sessionCount', 'lastResult'])
+          && validName(d.name, 30)
+          && d.phase in ['lobby', 'focus', 'waiting', 'done']
+          && d.round is int
+          && d.durationMin is int && d.durationMin >= 1 && d.durationMin <= 180
+          && d.graceSec in [0, 3, 5, 10]
+          && d.resetMode in ['restart', 'lobby']
+          && d.showTimer is bool
+          && d.participants is list && d.participants.size() <= 50
+          && d.totalMinutes is int
+          && d.sessionCount is int;
       }
 
-      // 合計時間は、集中が最後まで終わったときに1セット分だけ増やせる
-      function totalsOk() {
-        return (request.resource.data.totalMinutes == resource.data.totalMinutes
-                && request.resource.data.sessionCount == resource.data.sessionCount)
-          || (resource.data.phase == 'focus'
-              && request.resource.data.phase == 'done'
-              && request.resource.data.round == resource.data.round
-              && request.resource.data.totalMinutes == resource.data.totalMinutes + resource.data.durationMin
-              && request.resource.data.sessionCount == resource.data.sessionCount + 1
-              && request.time >= resource.data.startedAt + duration.value(resource.data.durationMin * 60 + 3, 's'));
+      // グループの状態の変わり方。これ以外の書き換えはすべて拒否する。
+      //   lobby（募集中）→ focus（集中中）→ done（完走）→ lobby
+      //   focus → 離脱 → lobby / focus（最初から）/ waiting（離脱した人が戻るのを待つ）
+      //   waiting → focus（戻ってきた）/ lobby（待つのをやめた）
+      function validStep(old, next, changed) {
+        return changesSettings(old, next, changed)
+          || starts(old, next, changed)
+          || resets(old, next, changed)
+          || resumes(old, next, changed)
+          || givesUpWaiting(old, next, changed)
+          || finishes(old, next, changed)
+          || goesAgain(old, next, changed);
+      }
+
+      function changesSettings(old, next, changed) {
+        return old.phase == 'lobby' && next.phase == 'lobby'
+          && changed.hasOnly(['durationMin', 'graceSec', 'resetMode', 'showTimer']);
+      }
+
+      // 参加者を決められるのはスタートした瞬間だけ（飛び入り禁止）。開始時刻は必ずサーバーの時刻
+      function starts(old, next, changed) {
+        return old.phase == 'lobby' && next.phase == 'focus'
+          && changed.hasOnly(['phase', 'startedAt', 'participants', 'lastViolation'])
+          && request.auth.uid in next.participants
+          && next.startedAt == request.time
+          && next.lastViolation == null;
+      }
+
+      function resets(old, next, changed) {
+        return old.phase == 'focus'
+          && changed.hasOnly(['phase', 'round', 'startedAt', 'lastViolation'])
+          && next.round == old.round + 1
+          && canJudge(old)
+          && validViolation(next.lastViolation, old)
+          && ((next.phase == 'lobby' && next.startedAt == old.startedAt)
+              || (next.phase == 'waiting' && old.resetMode == 'restart' && next.startedAt == old.startedAt)
+              || (next.phase == 'focus' && old.resetMode == 'restart' && next.startedAt == request.time));
+      }
+
+      function resumes(old, next, changed) {
+        return old.phase == 'waiting' && next.phase == 'focus'
+          && changed.hasOnly(['phase', 'startedAt'])
+          && request.auth.uid == old.lastViolation.uid
+          && next.startedAt == request.time;
+      }
+
+      function givesUpWaiting(old, next, changed) {
+        return old.phase == 'waiting' && next.phase == 'lobby' && changed.hasOnly(['phase']);
+      }
+
+      // 合計時間は、終了時刻を過ぎてから1セット分だけ増やせる
+      function finishes(old, next, changed) {
+        return old.phase == 'focus' && next.phase == 'done'
+          && changed.hasOnly(['phase', 'totalMinutes', 'sessionCount', 'lastResult'])
+          && canJudge(old)
+          && request.time >= endOf(old)
+          && next.totalMinutes == old.totalMinutes + old.durationMin
+          && next.sessionCount == old.sessionCount + 1
+          && next.lastResult.keys().hasOnly(['round', 'minutes', 'names'])
+          && next.lastResult.round == old.round
+          && next.lastResult.minutes == old.durationMin
+          && next.lastResult.names is list && next.lastResult.names.size() <= 50;
+      }
+
+      function goesAgain(old, next, changed) {
+        return old.phase == 'done' && next.phase == 'lobby'
+          && changed.hasOnly(['phase', 'round'])
+          && next.round == old.round + 1;
+      }
+
+      function endOf(d) {
+        return d.startedAt + duration.value(d.durationMin * 60 + 3, 's');
+      }
+
+      // 集中中の判定は参加者だけ。終わって5秒たっても残っていれば、ほかのメンバーも片付けられる
+      function canJudge(old) {
+        return request.auth.uid in old.participants
+          || request.time > endOf(old) + duration.value(5, 's');
+      }
+
+      function validViolation(v, old) {
+        return v.keys().hasAll(['uid', 'name', 'round', 'reason', 'at'])
+          && v.keys().hasOnly(['uid', 'name', 'round', 'reason', 'at'])
+          && v.uid in old.participants
+          && validName(v.name, 20)
+          && v.round == old.round
+          && v.reason in ['away', 'lost']
+          && v.at == request.time;
       }
     }
 
     match /groups/{code}/members/{uid} {
-      function validMember(d) {
-        return d.keys().hasOnly(['name', 'joinedAt', 'readyRound', 'awayRound', 'awaySince'])
-          && validName(d.name, 20);
-      }
-
       allow get: if signedIn() && (uid == request.auth.uid || isMember(code));
       allow list: if signedIn() && isMember(code);
-      allow create, update: if signedIn() && uid == request.auth.uid && validMember(request.resource.data);
+
+      allow create: if signedIn() && uid == request.auth.uid
+        && exists(/databases/$(database)/documents/groups/$(code))
+        && validMember(request.resource.data)
+        && request.resource.data.joinedAt == request.time
+        && nullOrNow(request.resource.data.awaySince)
+        && nullOrNow(request.resource.data.get('lastSeen', null));
+
+      allow update: if signedIn() && uid == request.auth.uid
+        && validMember(request.resource.data)
+        && request.resource.data.joinedAt == resource.data.joinedAt
+        && (request.resource.data.awaySince == resource.data.awaySince
+            || nullOrNow(request.resource.data.awaySince))
+        && (request.resource.data.get('lastSeen', null) == resource.data.get('lastSeen', null)
+            || nullOrNow(request.resource.data.get('lastSeen', null)));
+
       allow delete: if signedIn() && uid == request.auth.uid;
+
+      function validMember(d) {
+        return d.keys().hasOnly(['name', 'joinedAt', 'readyRound', 'awayRound', 'awaySince', 'lastSeen'])
+          && validName(d.name, 20)
+          && d.readyRound is int
+          && d.awayRound is int;
+      }
+
+      // 時刻は、サーバーの今の時刻か空だけ（うその時刻を書けない）
+      function nullOrNow(t) {
+        return t == null || t == request.time;
+      }
     }
   }
 }
