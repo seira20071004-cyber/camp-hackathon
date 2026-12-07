@@ -1,5 +1,7 @@
 .DS_Store
 .room-data*
+.firebase/
+*-debug.log
 android/.gradle/
 android/.idea/
 android/local.properties

@@ -1,0 +1,226 @@
+:root {
+  --bg: #11151c;
+  --card: #1b212b;
+  --line: #2c3442;
+  --text: #eef2f7;
+  --muted: #9aa6b6;
+  --accent: #4fd1a5;
+  --accent-text: #0c2a20;
+  --warn: #ff6b6b;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  min-height: 100dvh;
+  background: var(--bg);
+  color: var(--text);
+  font-family: system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif;
+  line-height: 1.6;
+}
+
+main {
+  max-width: 480px;
+  margin: 0 auto;
+  padding: 24px 16px 48px;
+}
+
+h1 { font-size: 1.4rem; margin: 0 0 16px; }
+h1 small { font-size: 0.75rem; color: var(--muted); font-weight: normal; }
+h2 { font-size: 1rem; margin: 24px 0 8px; color: var(--muted); }
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 20px 16px;
+}
+
+label { display: block; margin: 12px 0 4px; color: var(--muted); font-size: 0.9rem; }
+
+input, select {
+  width: 100%;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 1rem;
+}
+
+button {
+  display: block;
+  width: 100%;
+  margin-top: 12px;
+  padding: 14px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--accent);
+  color: var(--accent-text);
+  font-size: 1rem;
+  font-weight: bold;
+  cursor: pointer;
+}
+button.secondary { background: transparent; color: var(--text); border: 1px solid var(--line); }
+button.small { padding: 8px; font-size: 0.9rem; font-weight: normal; }
+button:disabled { opacity: 0.4; cursor: default; }
+
+.or { text-align: center; color: var(--muted); margin: 20px 0 0; font-size: 0.85rem; }
+.error { color: var(--warn); min-height: 1.6em; margin: 12px 0 0; }
+.hint { color: var(--muted); font-size: 0.85rem; margin: 8px 0 0; }
+.loading { text-align: center; color: var(--muted); margin-top: 40vh; }
+
+.code {
+  font-size: 2.4rem;
+  letter-spacing: 0.2em;
+  font-weight: bold;
+  text-align: center;
+  margin: 0;
+}
+.label { text-align: center; color: var(--muted); margin: 0; font-size: 0.85rem; }
+
+.members { list-style: none; margin: 0; padding: 0; }
+.members li {
+  display: flex;
+  justify-content: space-between;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+.members li:last-child { border-bottom: 0; }
+.status { color: var(--muted); }
+.status.ok { color: var(--accent); }
+.status.away { color: var(--warn); font-weight: bold; }
+
+.settings { display: grid; grid-template-columns: 1fr 1fr; gap: 0 12px; }
+.summary { color: var(--muted); font-size: 0.85rem; text-align: center; margin: 16px 0 0; }
+
+.focus { text-align: center; padding-top: 8vh; }
+.timer {
+  font-size: clamp(3.5rem, 22vw, 6rem);
+  font-variant-numeric: tabular-nums;
+  font-weight: bold;
+  margin: 8px 0 24px;
+}
+.timer.quiet { font-size: 2rem; color: var(--muted); }
+.focus .members { text-align: left; }
+
+.banner {
+  position: fixed;
+  left: 16px;
+  right: 16px;
+  top: 16px;
+  max-width: 448px;
+  margin: 0 auto;
+  padding: 16px;
+  border-radius: 12px;
+  background: var(--warn);
+  color: #fff;
+  font-weight: bold;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+}
+.banner.info { background: var(--accent); color: var(--accent-text); }
+
+.debug { color: var(--muted); font-size: 0.75rem; text-align: center; margin-top: 32px; }
+
+/* 上のバー */
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.topbar h1 { margin: 0; font-size: 1.25rem; flex: 1; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.topbar > :first-child, .topbar > :last-child { flex: 0 0 auto; min-width: 64px; }
+.topbar > :last-child { text-align: right; }
+.total { color: var(--muted); font-size: 0.8rem; }
+
+button.link {
+  display: inline;
+  width: auto;
+  margin: 0;
+  padding: 4px 0;
+  background: none;
+  color: var(--accent);
+  font-weight: normal;
+}
+button.link.danger { color: var(--warn); display: block; margin: 16px auto 0; }
+
+/* グループ一覧 */
+.group-list { display: grid; gap: 12px; padding-bottom: 96px; }
+.group-card {
+  display: block;
+  margin: 0;
+  text-align: left;
+  background: var(--card);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 18px 16px;
+}
+.group-name { display: block; font-size: 1.1rem; }
+.group-meta { display: block; color: var(--muted); font-size: 0.85rem; font-weight: normal; margin-top: 4px; }
+.chip { display: inline-block; margin-left: 6px; padding: 0 8px; border-radius: 999px; font-size: 0.75rem; }
+.chip.live { background: var(--warn); color: #fff; }
+.empty { color: var(--muted); text-align: center; margin-top: 30vh; }
+
+/* 右下の＋ボタン */
+.fab {
+  position: fixed;
+  right: max(16px, calc(50% - 224px));
+  bottom: calc(24px + env(safe-area-inset-bottom));
+  width: 60px;
+  height: 60px;
+  margin: 0;
+  padding: 0;
+  border-radius: 50%;
+  font-size: 2rem;
+  line-height: 1;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+}
+
+/* 下から出るメニュー */
+.sheet-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.5); }
+.sheet {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  max-width: 480px;
+  margin: 0 auto;
+  padding: 20px 16px calc(20px + env(safe-area-inset-bottom));
+  background: var(--card);
+  border-radius: 20px 20px 0 0;
+}
+
+.card + .card { margin-top: 16px; }
+.card h2:first-child { margin-top: 0; }
+
+/* 時間などの選択肢 */
+.presets { display: flex; flex-wrap: wrap; gap: 8px; }
+.chip-button {
+  width: auto;
+  margin: 0;
+  padding: 10px 16px;
+  background: transparent;
+  color: var(--text);
+  border: 1px solid var(--line);
+  font-weight: normal;
+}
+.chip-button.selected { background: var(--accent); color: var(--accent-text); border-color: var(--accent); font-weight: bold; }
+.custom {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+  color: var(--text);
+}
+.custom input { width: 84px; padding: 9px 10px; }
+.custom.selected input { border-color: var(--accent); }
+
+.test-settings { margin-top: 20px; color: var(--muted); }
+.test-settings summary { cursor: pointer; font-size: 0.9rem; }
+
+.invite { text-align: center; }
+.result p { margin: 4px 0; }
