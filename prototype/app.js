@@ -866,7 +866,7 @@ function lobbyView() {
             <span class="status ${isReady(m) ? 'ok' : ''}">${isReady(m) ? '準備OK' : '—'}</span>
           </li>`).join('')}
       </ul>
-      <button data-action="ready" class="${myReady ? 'secondary' : ''}">${myReady ? '準備OKを取り消す' : '今回参加する（準備OK）'}</button>
+      <button data-action="ready" class="${myReady ? 'secondary' : ''}" ${me() ? '' : 'disabled'}>${!me() ? '読み込み中…' : myReady ? '準備OKを取り消す' : '今回参加する（準備OK）'}</button>
     </section>
 
     <section class="card">
