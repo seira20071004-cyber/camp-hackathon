@@ -15,6 +15,7 @@ import { getAuth, signInAnonymously, onAuthStateChanged, connectAuthEmulator } f
 import {
   getFirestore, doc, collection, getDoc, setDoc, updateDoc, deleteDoc,
   onSnapshot, runTransaction, serverTimestamp, arrayUnion, arrayRemove, connectFirestoreEmulator,
+  disableNetwork, enableNetwork,
 } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js';
 import { firebaseConfig } from './firebase-config.js';
 import { icon } from './icons.js';
@@ -41,6 +42,11 @@ const HEARTBEAT_MS = 20_000;          // 集中中に「見ています」を書
 const LOST_MS = 45_000;               // これだけ「見ています」が途切れたら離脱とみなす（1回届かなくてもセーフ）
 const GRACE_MARGIN_MS = 1000;         // 通信の遅れで、猶予内に戻った人をアウトにしないための余裕
 const WAIT_LIMIT_MS = 5 * 60_000;     // 離脱した人がこれより後に戻ったら、再スタートせず募集画面に戻す
+const CHECK_FOCUS_MS = 15_000;        // 変更の知らせが止まっていないかを確かめる間隔（集中中）
+const CHECK_WAIT_MS = 5000;           // 同じく、スタートや戻ってくるのを待っている間
+const ARRIVE_MS = 1200;               // サーバーの変更が、知らせとして届くのを待つ時間
+const STUCK_MS = 6000;                // 書き込みの返事がこれだけ来なければ、つなぎ直す
+const RECONNECT_GAP_MS = 10_000;      // つなぎ直しを続けて行わないための間隔
 const OUTSIDER_DELAY_MS = 8000;       // 参加者がだれもいないとき、ほかのメンバーが片付けるまでの時間
 
 const state = {
@@ -64,6 +70,10 @@ const state = {
   wakeLockFailed: false,
   error: '',
   busy: null,             // 通信中の操作（なければ null）
+  busySince: 0,
+  checkNow: false,        // 次の見回りで、最新の状態かどうかをすぐ確かめる
+  lastCheck: 0,
+  lastReconnect: 0,
 };
 const groupListeners = new Map();
 let membersListener = null;
@@ -163,6 +173,7 @@ function applyHash() {
   if (next === state.groupId) return;
   state.groupId = next;
   state.members = [];
+  state.checkNow = true;
   state.shownViolation = undefined; // 開いた時点で残っている古い記録は表示しない
   state.sheet = null;
   state.error = '';
@@ -239,19 +250,76 @@ function syncGroupListeners() {
   for (const id of wanted) {
     if (groupListeners.has(id)) continue;
     groupListeners.set(id, onSnapshot(groupRef(id), snap => {
-      if (!snap.exists()) {
-        state.groups.delete(id);
+      if (snap.exists()) {
+        receiveGroup(id, snap.data({ serverTimestamps: 'estimate' }));
       } else {
-        state.groups.set(id, { id, ...snap.data({ serverTimestamps: 'estimate' }) });
-        if (id === state.groupId) {
-          noticeViolation();
-          syncWakeLock();
-        }
-        if (state.clockReady) openOngoingSession();
+        state.groups.delete(id);
+        render();
       }
-      render();
     }, onListenError));
   }
+}
+
+// グループの進み具合を数字にしたもの。必ず増えていくので、どちらの記録が新しいか比べられる
+const progress = group => group.round * 4 + ['waiting', 'lobby', 'focus', 'done'].indexOf(group.phase);
+
+function receiveGroup(id, data) {
+  const known = state.groups.get(id);
+  if (known && progress(data) < progress(known)) return; // 遅れて届いた古い記録
+  state.groups.set(id, { id, ...data });
+  if (id === state.groupId) {
+    noticeViolation();
+    syncWakeLock();
+  }
+  if (state.clockReady) openOngoingSession();
+  render();
+}
+
+// ---------- 変更の知らせが止まったときの立て直し ----------
+//
+// ふだんは変更があるとサーバーから知らせが届く（onSnapshot）。ところが電波の切り替わりなどで、
+// つながっているように見えたまま知らせだけが数十秒止まることがある。そのままだと、スタートしても
+// 画面が募集中のままになる。そこで、最新の記録を直接読んで比べ、遅れていたらつなぎ直す。
+
+async function reconnect() {
+  if (Date.now() - state.lastReconnect < RECONNECT_GAP_MS) return;
+  state.lastReconnect = Date.now();
+  console.warn('知らせが止まっているようなので、つなぎ直します');
+  try {
+    await disableNetwork(db);
+  } finally {
+    await enableNetwork(db);
+  }
+}
+
+async function catchUp(id) {
+  state.lastCheck = Date.now();
+  try {
+    const latest = await readFresh(groupRef(id));
+    if (!latest) return;
+    const arrived = () => !state.groups.has(id) || progress(state.groups.get(id)) >= progress(latest);
+    for (let waited = 0; !arrived() && waited < ARRIVE_MS; waited += 100) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    if (arrived()) return;
+    receiveGroup(id, latest);
+    await reconnect();
+  } catch (error) {
+    console.warn('最新の状態を確かめられませんでした', error);
+  }
+}
+
+// 開いた直後・戻ってきた直後と、ほかの人の操作を待っている間は、ときどき確かめる
+function checkConnection() {
+  if (document.hidden) return;
+  if (state.busy && Date.now() - state.busySince > STUCK_MS) reconnect().catch(console.warn);
+  const group = currentGroup();
+  if (!group) return;
+  const waiting = sessionActive() || (group.phase === 'lobby' && !!me() && isReady(me()));
+  const interval = focusActive() ? CHECK_FOCUS_MS : CHECK_WAIT_MS;
+  if (!state.checkNow && !(waiting && Date.now() - state.lastCheck > interval)) return;
+  state.checkNow = false;
+  catchUp(group.id);
 }
 
 // サーバーにある最新の内容を読む。getDoc や getDocFromServer は、見張っている文書だと
@@ -392,6 +460,7 @@ document.addEventListener('visibilitychange', () => {
     showBanner(...banner);
   }
   state.wakeLockFailed = false;
+  state.checkNow = true; // 裏にいる間に通信が切れていることがある
   syncWakeLock();
   render();
 });
@@ -432,28 +501,30 @@ function patrol() {
   if (!group || document.hidden || !state.clockReady || state.judging || Date.now() < state.nextJudgeAt) return;
   const selfAway = iWasAway(group);
   if (group.phase === 'waiting' && group.lastViolation?.uid === state.uid) {
-    settle(() => resumeAfterReturn(group));
+    settle(group.id, () => resumeAfterReturn(group));
     return;
   }
   if (group.phase !== 'focus' || !group.startedAt || !state.members.length) return;
 
   const late = serverNow() - times(group).end;
   if (!isParticipant(group)) {
-    if (late > OUTSIDER_DELAY_MS) settle(() => judge(group, false));
+    if (late > OUTSIDER_DELAY_MS) settle(group.id, () => judge(group, false));
     return;
   }
   // 終了時は全員が同時に書き込まないよう、1秒ずつずらす（先頭の人がいなければ次の人が書く）
   const myTurn = late > 1000 * (1 + group.participants.indexOf(state.uid));
   if (selfAway || myTurn || (late < 0 && findViolator(group, state.members))) {
-    settle(() => judge(group, selfAway));
+    settle(group.id, () => judge(group, selfAway));
   }
 }
 
-async function settle(work) {
+async function settle(groupId, work) {
   state.judging = true;
   let settled = false;
   try {
     settled = await work();
+    if (settled) await catchUp(groupId);
+    else await reconnect(); // 手元では離脱に見えたのに違った = 手元のメンバー情報が古い
   } catch (error) {
     console.error(error);
   }
@@ -573,11 +644,26 @@ async function moveGroup(group, fromPhase, update) {
   const notMoved = latest => latest?.phase === fromPhase && latest.round === group.round;
   try {
     await runTransaction(db, async tx => {
-      if (notMoved((await tx.get(ref)).data())) tx.update(ref, update);
+      if (!notMoved((await tx.get(ref)).data())) return;
+      tx.update(ref, typeof update === 'function' ? await update(tx) : update);
     });
   } catch (error) {
     // ほぼ同時に押して負けた側は、ルールに拒否される。もう進んでいるならエラーではない
     if (error.code !== 'permission-denied' || notMoved(await readFresh(ref))) throw error;
+  }
+  await catchUp(group.id);
+}
+
+// 設定を変える。手元の画面が古くて断られたときは、エラーにせず最新の画面に進める
+async function changeSettings(update) {
+  const { id, round, phase } = currentGroup();
+  try {
+    await updateDoc(groupRef(id), update);
+  } catch (error) {
+    if (error.code !== 'permission-denied') throw error;
+    await catchUp(id);
+    const now = state.groups.get(id);
+    if (now?.round === round && now.phase === phase) throw error;
   }
 }
 
@@ -621,10 +707,13 @@ const actions = {
   },
   async start() {
     const group = currentGroup();
-    const participants = state.members.filter(m => isReady(m)).map(m => m.uid);
-    if (!participants.includes(state.uid)) throw new UserError('先に「準備OK」を押してください。');
-    await moveGroup(group, 'lobby', {
-      phase: 'focus', startedAt: serverTimestamp(), participants, lastViolation: null,
+    const uids = state.members.map(m => m.uid);
+    // 画面の「準備OK」が古いことがあるので、スタートの瞬間に全員分を読み直して決める
+    await moveGroup(group, 'lobby', async tx => {
+      const docs = await Promise.all(uids.map(uid => tx.get(memberRef(group.id, uid))));
+      const participants = docs.filter(d => d.data()?.readyRound === group.round).map(d => d.id);
+      if (!participants.includes(state.uid)) throw new UserError('先に「準備OK」を押してください。');
+      return { phase: 'focus', startedAt: serverTimestamp(), participants, lastViolation: null };
     });
   },
   async again() {
@@ -644,10 +733,10 @@ const actions = {
     showBanner('招待リンクをコピーしました', 'info');
   },
   async preset(button) {
-    await updateDoc(groupRef(state.groupId), { durationMin: Number(button.dataset.minutes) });
+    await changeSettings({ durationMin: Number(button.dataset.minutes) });
   },
   async showTimer(button) {
-    await updateDoc(groupRef(state.groupId), { showTimer: button.dataset.value === 'true' });
+    await changeSettings({ showTimer: button.dataset.value === 'true' });
   },
   async setting(input) {
     const key = input.dataset.setting;
@@ -656,7 +745,7 @@ const actions = {
     if (key === 'durationMin' && !(Number.isInteger(next) && next >= 1 && next <= 180)) {
       throw new UserError('時間は1〜180分で入れてください。');
     }
-    await updateDoc(groupRef(state.groupId), { [key]: next });
+    await changeSettings({ [key]: next });
   },
 };
 
@@ -679,6 +768,7 @@ async function run(action, element) {
     return;
   }
   state.busy = key;
+  state.busySince = Date.now();
   state.error = '';
   try {
     await actions[action](element);
@@ -737,6 +827,10 @@ function render() {
     ? { id: active.id, value: active.value, start: active.selectionStart, end: active.selectionEnd }
     : null;
 
+  // ボタンを押した瞬間は入力欄から外れているので、フォームの中身は別に覚えておく
+  const typed = [...root.querySelectorAll('form input[id]')]
+    .filter(input => input.value !== input.defaultValue).map(input => [input.id, input.value]);
+
   let html;
   if (!state.uid || state.profile === undefined) html = `<p class="loading">${escapeHtml(state.error || '接続中…')}</p>`;
   else if (!state.profile) html = nameView();
@@ -754,6 +848,10 @@ function render() {
   lastHtml = html;
   root.innerHTML = html;
 
+  for (const [id, text] of typed) {
+    const input = root.querySelector(`form input#${id}`);
+    if (input) input.value = text;
+  }
   if (keep) {
     const input = document.getElementById(keep.id);
     if (input && 'value' in input) {
@@ -1065,6 +1163,7 @@ setInterval(() => {
   if (viewKey() !== lastView) render();
   else updateClock();
   patrol();
+  checkConnection();
   heartbeat();
   syncWakeLock();
 }, 250);
