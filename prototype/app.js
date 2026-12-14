@@ -17,6 +17,8 @@ import {
   onSnapshot, runTransaction, serverTimestamp, arrayUnion, arrayRemove, connectFirestoreEmulator,
 } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js';
 import { firebaseConfig } from './firebase-config.js';
+import { icon } from './icons.js';
+import { growingTree, setGrowth, felledTree, grownTree, forest } from './tree.js';
 
 // URL に ?u=b のように付けると別ユーザーとして動く（1台のPCで2人分を試すため）
 const params = new URLSearchParams(location.search);
@@ -122,11 +124,10 @@ const focusActive = () => sessionActive() && currentGroup().phase === 'focus';
 
 function settingsSummary(group) {
   return [
-    `${group.durationMin}分`,
-    `タイマー表示: ${group.showTimer ? 'あり' : 'なし'}`,
-    `猶予: ${group.graceSec}秒`,
-    `離脱したら: ${group.resetMode === 'restart' ? '最初から再スタート' : '準備OK画面に戻る'}`,
-  ].join(' / ');
+    `${group.durationMin}分で1本`,
+    group.graceSec ? `猶予${group.graceSec}秒` : '',
+    group.resetMode === 'lobby' ? '離脱したら準備OK画面へ' : '',
+  ].filter(Boolean).join('・');
 }
 
 let bannerTimer;
@@ -532,9 +533,9 @@ function noticeViolation() {
     ? (mine ? 'あなたの通信が途切れました' : `${withHonorific(v.name)}と通信できなくなりました`)
     : `${mine ? 'あなた' : withHonorific(v.name)}が画面を離れました`;
   const next = {
-    focus: 'タイマーを最初からやり直します',
-    waiting: '戻ってきたら最初からやり直します',
-  }[group.phase] ?? '準備OK画面に戻ります';
+    focus: '木が切られたので、芽からやり直します',
+    waiting: '戻ってきたら、芽からやり直します',
+  }[group.phase] ?? '木が切られたので、準備OK画面に戻ります';
   showBanner(`⚠ ${what}。${next}。`);
   navigator.vibrate?.([200, 100, 200]);
 }
@@ -770,73 +771,86 @@ function errorView() {
 
 function nameView() {
   return `
-    <section class="card">
-      <h1>連帯責任タイマー</h1>
-      <p class="hint">友達と同じグループで集中。だれか1人でも画面を離れたら、全員のタイマーがリセットされます。</p>
-      <form data-submit="saveName">
-        <label for="name">あなたの名前</label>
-        <input id="name" maxlength="20" placeholder="例: はる" autocomplete="nickname">
-        <button>はじめる</button>
-      </form>
-      ${errorView()}
+    <section class="welcome">
+      ${grownTree(4)}
+      <div class="welcome-body">
+        <h1>連帯責任タイマー</h1>
+        <p>友達と1本の木を育てながら集中。<br>だれか1人でも画面を離れたら、木は切り倒されます。</p>
+        <form data-submit="saveName">
+          <label for="name">あなたの名前</label>
+          <input id="name" maxlength="20" placeholder="例: はる" autocomplete="nickname">
+          <button class="primary">はじめる</button>
+        </form>
+        ${errorView()}
+      </div>
     </section>`;
 }
 
 function homeView() {
   const groups = state.profile.groupIds.map(id => state.groups.get(id)).filter(Boolean);
-  const list = groups.length
-    ? groups.map(group => `
-        <button class="group-card" data-action="open" data-id="${escapeHtml(group.id)}">
-          <span class="group-name">${escapeHtml(group.name)}</span>
-          <span class="group-meta">
-            合計 ${formatTotal(group.totalMinutes)}・${group.sessionCount}回
-            ${ONGOING.includes(stageOf(group)) ? '<span class="chip live">集中中</span>' : ''}
-          </span>
-        </button>`).join('')
-    : '<p class="empty">まだグループがありません。<br>右下の＋から作るか、招待キーで参加しましょう。</p>';
+  const list = groups.map(group => `
+    <button class="group-card" data-action="open" data-id="${escapeHtml(group.id)}">
+      <span class="group-top">
+        <span class="group-name">${escapeHtml(group.name)}</span>
+        ${ONGOING.includes(stageOf(group)) ? '<span class="chip live">集中中</span>' : ''}
+        ${icon('chevron-right')}
+      </span>
+      ${forest(group.sessionCount)}
+      <span class="group-meta">${group.sessionCount
+        ? `<b>${group.sessionCount}</b>本の森　合計 <b>${formatTotal(group.totalMinutes)}</b>`
+        : 'まだ木がありません'}</span>
+    </button>`).join('');
   return `
-    <header class="topbar">
+    <header class="topbar home">
       <h1>グループ</h1>
-      <button class="link" data-action="sheet" data-sheet="name">${escapeHtml(state.profile.name)}</button>
+      <button class="pill" data-action="sheet" data-sheet="name" aria-label="名前を変える">${icon('user')}${escapeHtml(state.profile.name)}</button>
     </header>
-    <div class="group-list">${list}</div>
+    ${list ? `<div class="group-list">${list}</div>` : `
+      <div class="empty">
+        ${icon('seedling')}
+        <p><b>まだグループがありません</b><br>右下の＋から作るか、招待キーで参加しましょう。</p>
+      </div>`}
     ${state.sheet ? '' : errorView()}
-    <button class="fab" data-action="sheet" data-sheet="menu" aria-label="グループを追加">＋</button>
+    <button class="fab" data-action="sheet" data-sheet="menu" aria-label="グループを追加">${icon('plus')}</button>
     ${sheetView()}`;
 }
 
 function sheetView() {
   if (!state.sheet) return '';
   const invited = params.get('join') || '';
-  const body = {
-    menu: `
-      <button data-action="sheet" data-sheet="create">グループを作る</button>
-      <button class="secondary" data-action="sheet" data-sheet="join">招待キーで参加</button>`,
-    create: `
+  const [title, body] = {
+    menu: ['グループを追加', `
+      <button class="menu-item" data-action="sheet" data-sheet="create">
+        ${icon('seedling')}<span><b>グループを作る</b><small>友達を招待して、一緒に森を育てる</small></span>${icon('chevron-right')}
+      </button>
+      <button class="menu-item" data-action="sheet" data-sheet="join">
+        ${icon('key')}<span><b>招待キーで参加</b><small>友達からもらった6文字を入れる</small></span>${icon('chevron-right')}
+      </button>`],
+    create: ['グループを作る', `
       <form data-submit="create">
         <label for="group-name">グループ名</label>
         <input id="group-name" maxlength="30" placeholder="例: テスト勉強組">
-        <button>作る</button>
-      </form>`,
-    join: `
+        <button class="primary">作る</button>
+      </form>`],
+    join: ['招待キーで参加', `
       <form data-submit="join">
         <label for="key">招待キー（6文字）</label>
-        <input id="key" maxlength="6" autocapitalize="characters" autocomplete="off"
-               placeholder="例: K7QX2M" value="${escapeHtml(invited)}">
-        <button>参加する</button>
-      </form>`,
-    name: `
+        <input id="key" class="key-input" maxlength="6" autocapitalize="characters" autocomplete="off"
+               placeholder="K7QX2M" value="${escapeHtml(invited)}">
+        <button class="primary">参加する</button>
+      </form>`],
+    name: ['名前を変える', `
       <form data-submit="saveName">
         <label for="name">あなたの名前</label>
         <input id="name" maxlength="20" value="${escapeHtml(state.profile.name)}">
-        <button>変更する</button>
-      </form>`,
+        <button class="primary">変更する</button>
+      </form>`],
   }[state.sheet];
   return `
     <div class="sheet-backdrop" data-action="sheet"></div>
-    <section class="sheet">
+    <section class="sheet" role="dialog" aria-label="${title}">
+      <header><h2>${title}</h2><button class="icon-button" data-action="sheet" aria-label="閉じる">${icon('x')}</button></header>
       ${body}
-      <button class="secondary small" data-action="sheet">閉じる</button>
       ${errorView()}
     </section>`;
 }
@@ -844,10 +858,19 @@ function sheetView() {
 function groupHeader(group, { canLeave }) {
   return `
     <header class="topbar">
-      ${canLeave ? '<button class="link" data-action="back">← 一覧</button>' : '<span></span>'}
+      ${canLeave ? `<button class="icon-button" data-action="back" aria-label="グループ一覧へ">${icon('chevron-left')}</button>` : '<span></span>'}
       <h1>${escapeHtml(group.name)}</h1>
-      <span class="total">合計 ${formatTotal(group.totalMinutes)}</span>
+      <span></span>
     </header>`;
+}
+
+// 名前の木札。準備OKや離脱で見た目が変わる
+function nameTag(m, kind, status) {
+  return `
+    <li class="tag ${kind}">
+      <span class="tag-name">${escapeHtml(m.name)}</span>
+      <span class="tag-status">${m.uid === state.uid ? 'あなた・' : ''}${status}</span>
+    </li>`;
 }
 
 function lobbyView() {
@@ -855,40 +878,39 @@ function lobbyView() {
   const ready = state.members.filter(m => isReady(m));
   const myReady = me() ? isReady(me()) : false;
   const custom = !PRESETS.includes(group.durationMin);
+  const v = group.lastViolation;
+  const justCut = v && v.round === group.round - 1;
   return `
     ${groupHeader(group, { canLeave: true })}
-    <section class="card">
-      <h2>メンバー（準備OK ${ready.length} / ${state.members.length}人）</h2>
-      <ul class="members">
-        ${state.members.map(m => `
-          <li>
-            <span>${escapeHtml(m.name)}${m.uid === state.uid ? '（あなた）' : ''}</span>
-            <span class="status ${isReady(m) ? 'ok' : ''}">${isReady(m) ? '準備OK' : '—'}</span>
-          </li>`).join('')}
-      </ul>
-      <button data-action="ready" class="${myReady ? 'secondary' : ''}" ${me() ? '' : 'disabled'}>${!me() ? '読み込み中…' : myReady ? '準備OKを取り消す' : '今回参加する（準備OK）'}</button>
+    ${justCut ? `<p class="cut-note">前回は${escapeHtml(withHonorific(v.name))}が離れて、木が切られました</p>` : ''}
+    <section class="forest-strip">
+      ${forest(group.sessionCount)}
+      <p>${group.sessionCount ? `<b>${group.sessionCount}</b>本の森　合計 <b>${formatTotal(group.totalMinutes)}</b>` : '最初の1本を育てましょう'}</p>
     </section>
 
-    <section class="card">
+    <section class="block">
+      <h2>メンバー<small>準備OK ${ready.length} / ${state.members.length}人</small></h2>
+      <ul class="tags">
+        ${state.members.map(m => nameTag(m, isReady(m) ? 'ok' : 'idle', isReady(m) ? '準備OK' : 'まだ')).join('')}
+      </ul>
+    </section>
+
+    <section class="block">
       <h2>集中する時間</h2>
-      <div class="presets">
+      <div class="segments">
         ${PRESETS.map(min => `
-          <button class="chip-button ${group.durationMin === min ? 'selected' : ''}" data-action="preset" data-minutes="${min}">${min}分</button>`).join('')}
-        <label class="custom ${custom ? 'selected' : ''}">
-          <input id="custom-minutes" type="number" inputmode="numeric" min="1" max="180"
-                 data-setting="durationMin" value="${custom ? group.durationMin : ''}" placeholder="自由">分
+          <button class="segment ${group.durationMin === min ? 'selected' : ''}" aria-pressed="${group.durationMin === min}" data-action="preset" data-minutes="${min}">${min}分</button>`).join('')}
+        <label class="segment custom ${custom ? 'selected' : ''}">
+          <input id="custom-minutes" type="number" inputmode="numeric" min="1" max="180" aria-label="自由に決める（分）"
+                 data-setting="durationMin" value="${custom ? group.durationMin : ''}" placeholder="自由"><span>分</span>
         </label>
       </div>
-
-      <h2>タイマー表示</h2>
-      <div class="presets">
-        ${[true, false].map(on => `
-          <button class="chip-button ${group.showTimer === on ? 'selected' : ''}"
-                  data-action="showTimer" data-value="${on}">${on ? 'あり' : 'なし'}</button>`).join('')}
-      </div>
-
+      <button class="switch-row" role="switch" aria-checked="${group.showTimer}" data-action="showTimer" data-value="${!group.showTimer}">
+        <span><b>残り時間を数字で出す</b><small>オフだと、木の育ち具合だけ見えます</small></span>
+        <i class="switch"></i>
+      </button>
       <details class="test-settings" ${state.testOpen ? 'open' : ''}>
-        <summary>テスト用の設定</summary>
+        <summary>${icon('adjustments-horizontal')}テスト用の設定</summary>
         <div class="settings">
           <div>
             <label for="s-grace">猶予</label>
@@ -905,79 +927,101 @@ function lobbyView() {
           </div>
         </div>
       </details>
-
-      <button data-action="start" ${myReady ? '' : 'disabled'}>
-        ${myReady ? `${ready.length}人でスタート` : '準備OKを押すとスタートできます'}
-      </button>
-      <p class="hint">準備OKを押した人だけで始まります。始まったあとは途中から参加できません。</p>
     </section>
 
-    <section class="card invite">
-      <p class="label">招待キー</p>
-      <p class="code">${escapeHtml(group.id)}</p>
-      <button class="secondary small" data-action="copy">招待リンクをコピー</button>
-      <button class="link danger" data-action="leave">このグループを抜ける</button>
+    <section class="block invite">
+      <h2>友達を招待</h2>
+      <div class="invite-row">
+        <p class="code" aria-label="招待キー">${escapeHtml(group.id)}</p>
+        <button class="secondary" data-action="copy">${icon('copy')}リンクをコピー</button>
+      </div>
     </section>
-    ${errorView()}`;
+    <button class="quiet-danger" data-action="leave">${icon('logout')}このグループを抜ける</button>
+
+    <div class="action-bar">
+      ${errorView()}
+      ${myReady ? `
+        <div class="action-row">
+          <button class="secondary" data-action="ready">準備OKを取り消す</button>
+          <button class="primary" data-action="start">${icon('player-play')}${ready.length}人でスタート</button>
+        </div>` : `
+        <button class="primary" data-action="ready" ${me() ? '' : 'disabled'}>${me() ? `${icon('check')}今回参加する（準備OK）` : '読み込み中…'}</button>`}
+      <p class="hint">準備OKの人だけで始まり、途中参加はできません</p>
+    </div>`;
 }
 
 function focusView() {
   const group = currentGroup();
   const participant = isParticipant(group);
-  const rows = state.members.filter(m => group.participants.includes(m.uid)).map(m => {
+  const v = group.lastViolation;
+  const tags = state.members.filter(m => group.participants.includes(m.uid)).map(m => {
     const away = m.awayRound === group.round && m.awaySince;
-    return `
-      <li>
-        <span>${escapeHtml(m.name)}${m.uid === state.uid ? '（あなた）' : ''}</span>
-        <span class="status ${away ? 'away' : 'ok'}">${away ? '離脱中！' : '集中中'}</span>
-      </li>`;
+    return nameTag(m, away ? 'away' : 'ok', away ? '離脱中！' : '集中中');
   }).join('');
   return `
-    ${groupHeader(group, { canLeave: !participant })}
-    <section class="focus">
-      <p class="label" id="phase-label"></p>
-      <p class="timer" id="timer"></p>
-      ${participant ? '' : '<p class="hint">いま集中中です。終わるまで途中から参加できません。</p>'}
-      <div class="card"><ul class="members">${rows}</ul></div>
-      <p class="summary">${escapeHtml(settingsSummary(group))}</p>
-      <p class="summary" id="wakelock"></p>
-      ${errorView()}
-    </section>`;
+    <div class="landscape">
+      ${groupHeader(group, { canLeave: !participant })}
+      <div class="sky">
+        <p class="timer" id="timer"></p>
+        <p class="label" id="phase-label"></p>
+      </div>
+      ${growingTree({ stump: !!v && v.round === group.round - 1 })}
+      <div class="soil-area">
+        ${participant ? '' : '<p class="notice">いま集中中です。終わるまで途中から参加できません。</p>'}
+        <ul class="tags">${tags}</ul>
+        <p class="summary">${escapeHtml(settingsSummary(group))}</p>
+        <p class="summary" id="wakelock"></p>
+        ${errorView()}
+      </div>
+    </div>`;
 }
 
 function waitingView() {
   const group = currentGroup();
   const v = group.lastViolation;
   const mine = v.uid === state.uid;
+  const name = escapeHtml(withHonorific(v.name));
+  const { start, end } = times(group);
+  const growth = v.at ? (v.at.toMillis() - start) / (end - start) : 0;
   return `
-    ${groupHeader(group, { canLeave: !isParticipant(group) })}
-    <section class="focus">
-      <p class="label">一時停止中</p>
-      <p class="timer quiet">${mine ? '再開しています…' : `${escapeHtml(withHonorific(v.name))}を待っています`}</p>
-      <p class="hint">${mine ? '' : '戻ってきたら、全員のタイマーが最初から始まります。'}</p>
-      <button class="secondary" data-action="stopWaiting">待たずに準備OK画面へ戻る</button>
-      ${errorView()}
-    </section>`;
+    <div class="landscape cut-scene">
+      ${groupHeader(group, { canLeave: !isParticipant(group) })}
+      <div class="sky">
+        <p class="cut-title">木が切られました</p>
+        <p class="label">${mine ? '再開しています…' : `${name}を待っています`}</p>
+      </div>
+      ${felledTree(growth)}
+      <div class="soil-area">
+        <p class="notice">${mine ? 'まもなく、新しい芽から始まります。' : `${name}${v.reason === 'lost' ? 'の通信が途切れました' : 'が画面を離れました'}。戻ってきたら、全員が芽からやり直します。`}</p>
+        <button class="secondary" data-action="stopWaiting">待たずに準備OK画面へ戻る</button>
+        ${errorView()}
+      </div>
+    </div>`;
 }
 
 function resultView() {
   const group = currentGroup();
   const result = group.phase === 'done' ? group.lastResult : null;
   return `
-    ${groupHeader(group, { canLeave: true })}
-    <section class="focus">
-      <p class="label">${result ? 'おつかれさま！' : '時間になりました'}</p>
-      <p class="timer ${result ? '' : 'quiet'}">${result ? '完走！' : '結果を確認中…'}</p>
-      <div class="card result">
-        ${result ? `
-          <p><strong>${result.minutes}分</strong> 集中しました</p>
-          <p class="hint">参加: ${result.names.map(name => escapeHtml(name)).join('、')}</p>` : '<p class="hint">全員が最後まで集中できたか確認しています。</p>'}
-        <p>グループの合計 <strong>${formatTotal(group.totalMinutes)}</strong>（${group.sessionCount}回）</p>
+    <div class="landscape ${result ? 'grown' : ''}">
+      ${groupHeader(group, { canLeave: true })}
+      <div class="sky">
+        <p class="cut-title">${result ? '完走！' : '結果を確認中…'}</p>
+        <p class="label">${result ? `${group.sessionCount}本目の木が育ちました` : '全員が最後まで集中できたか確認しています'}</p>
       </div>
-      <button data-action="again" ${group.phase === 'done' ? '' : 'disabled'}>もう一回（準備OK画面へ）</button>
-      <button class="secondary" data-action="back">グループ一覧へ</button>
-      ${errorView()}
-    </section>`;
+      ${grownTree(result ? result.names.length : 0)}
+      <div class="soil-area">
+        ${result ? `
+          <dl class="stats">
+            <div><dt>今回</dt><dd>${result.minutes}<small>分</small></dd></div>
+            <div><dt>グループの合計</dt><dd>${formatTotal(group.totalMinutes).replace(/(\d+)(時間|分)/g, '$1<small>$2</small>')}</dd></div>
+          </dl>
+          <ul class="tags">${result.names.map(name => `<li class="tag ok"><span class="tag-name">${escapeHtml(name)}</span><span class="tag-status">最後まで集中</span></li>`).join('')}</ul>` : ''}
+        <button class="primary" data-action="again" ${group.phase === 'done' ? '' : 'disabled'}>${icon('refresh')}もう一回（準備OK画面へ）</button>
+        <button class="secondary" data-action="back">グループ一覧へ</button>
+        ${errorView()}
+      </div>
+    </div>`;
 }
 
 function debugView() {
@@ -994,16 +1038,17 @@ function updateClock() {
   const now = serverNow();
   const stage = stageOf(group);
   timer.classList.remove('quiet');
+  setGrowth((now - start) / (end - start));
   if (stage === 'countdown') {
     label.textContent = 'まもなく開始';
     timer.textContent = String(Math.ceil((start - now) / 1000));
   } else {
-    label.textContent = '集中中 — 画面を離れると全員リセット';
+    label.textContent = '画面を離れると全員リセット';
     if (group.showTimer) {
       const left = Math.max(0, Math.ceil((end - now) / 1000));
       timer.textContent = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`;
     } else {
-      timer.textContent = '集中中…';
+      timer.textContent = '集中中';
       timer.classList.add('quiet');
     }
   }
