@@ -25,8 +25,8 @@ const clamp = (n, min = 0, max = 1) => Math.min(max, Math.max(min, n));
 const ease = n => 1 - (1 - clamp(n)) ** 2;
 const f = n => n.toFixed(1);
 
-// 幹と葉。地面から生えた1本の木
-function treeParts(growth, fruits = 0) {
+// 幹と葉。地面から生えた1本の木。base は幹と双葉、crown は風で揺れる葉と実
+function treePieces(growth, fruits = 0) {
   const p = clamp(growth);
   const tall = 0.12 + 0.88 * ease(p / 0.85);
   const wide = 0.16 + 0.84 * ease(p);
@@ -56,7 +56,12 @@ function treeParts(growth, fruits = 0) {
 
   const berries = FRUITS.slice(0, fruits)
     .map(([x, y]) => `<circle class="fruit" cx="${x}" cy="${y}" r="8"/>`).join('');
-  return `${trunk}${twin}<g class="sway">${leaves}${berries}</g>`;
+  return { base: trunk + twin, crown: leaves + berries };
+}
+
+function treeParts(growth, fruits = 0) {
+  const { base, crown } = treePieces(growth, fruits);
+  return `${base}<g class="sway">${crown}</g>`;
 }
 
 function stumpParts(x, size = 1) {
@@ -74,7 +79,7 @@ const scene = (inner, label, id = '') => `
 
 // 集中中の木。育ち具合は setGrowth で少しずつ変える。前回切られていたら、横に切り株が残る
 export function growingTree({ stump = false } = {}) {
-  return scene(`${GRASS}${stump ? stumpParts(58) : ''}<g class="tree"></g>`, '育っている途中の木', 'tree');
+  return scene(`${GRASS}${stump ? stumpParts(58) : ''}<g class="tree"><g class="base"></g><g class="sway"></g></g>`, '育っている途中の木', 'tree');
 }
 
 export function setGrowth(growth) {
@@ -83,7 +88,9 @@ export function setGrowth(growth) {
   const step = Math.round(clamp(growth) * 400); // 400段階より細かい変化は見えないので描き直さない
   if (svg.dataset.step === String(step)) return;
   svg.dataset.step = step;
-  svg.querySelector('.tree').innerHTML = treeParts(step / 400);
+  const { base, crown } = treePieces(step / 400);
+  svg.querySelector('.base').innerHTML = base;
+  svg.querySelector('.sway').innerHTML = crown; // 揺れている枠はそのまま、中身だけ差し替える
 }
 
 // 切り倒された木

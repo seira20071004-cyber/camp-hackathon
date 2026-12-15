@@ -115,8 +115,11 @@ service cloud.firestore {
           && next.startedAt == request.time;
       }
 
+      // 待つのをやめられるのは、その回の参加者だけ。参加者がだれも来ないときのため、5分たてばほかのメンバーも
       function givesUpWaiting(old, next, changed) {
-        return old.phase == 'waiting' && next.phase == 'lobby' && changed.hasOnly(['phase']);
+        return old.phase == 'waiting' && next.phase == 'lobby' && changed.hasOnly(['phase'])
+          && (request.auth.uid in old.participants
+              || request.time > old.lastViolation.at + duration.value(300, 's'));
       }
 
       // 合計時間は、終了時刻を過ぎてから1セット分だけ増やせる

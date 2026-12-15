@@ -34,6 +34,7 @@ if (location.hostname === 'localhost' && params.has('emu')) {
   connectFirestoreEmulator(db, '127.0.0.1', 8080);
 }
 
+const IN_LINE = /\bLine\//i.test(navigator.userAgent); // LINEの中のブラウザで開いている
 const COUNTDOWN_MS = 3000;
 const KEY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const PRESETS = [25, 30, 60];
@@ -43,8 +44,9 @@ const LOST_MS = 45_000;               // これだけ「見ています」が途
 const GRACE_MARGIN_MS = 1000;         // 通信の遅れで、猶予内に戻った人をアウトにしないための余裕
 const WAIT_LIMIT_MS = 5 * 60_000;     // 離脱した人がこれより後に戻ったら、再スタートせず募集画面に戻す
 const CHECK_FOCUS_MS = 15_000;        // 変更の知らせが止まっていないかを確かめる間隔（集中中）
-const CHECK_WAIT_MS = 5000;           // 同じく、スタートや戻ってくるのを待っている間
-const ARRIVE_MS = 1200;               // サーバーの変更が、知らせとして届くのを待つ時間
+const CHECK_WAIT_MS = 5000;           // 同じく、スタートや戻ってくるのを待っている間（何も起きなければ間をのばす）
+const CHECK_WAIT_MAX_MS = 60_000;
+const ARRIVE_MS = 2500;               // サーバーの変更が、知らせとして届くのを待つ時間
 const STUCK_MS = 6000;                // 書き込みの返事がこれだけ来なければ、つなぎ直す
 const RECONNECT_GAP_MS = 10_000;      // つなぎ直しを続けて行わないための間隔
 const OUTSIDER_DELAY_MS = 8000;       // 参加者がだれもいないとき、ほかのメンバーが片付けるまでの時間
@@ -73,7 +75,11 @@ const state = {
   busySince: 0,
   checkNow: false,        // 次の見回りで、最新の状態かどうかをすぐ確かめる
   lastCheck: 0,
+  checkGap: CHECK_WAIT_MS,
+  checking: false,        // 最新かどうかを確かめている最中か
+  transactions: 0,        // 実行中のトランザクションの数（つなぎ直しで邪魔しないため）
   lastReconnect: 0,
+  lastAwayClear: 0,
 };
 const groupListeners = new Map();
 let membersListener = null;
@@ -256,7 +262,10 @@ function syncGroupListeners() {
         state.groups.delete(id);
         render();
       }
-    }, onListenError));
+    }, error => {
+      groupListeners.delete(id); // エラーで見張りは止まるので、つなぎ直したときに始め直せるようにする
+      onListenError(error);
+    }));
   }
 }
 
@@ -266,6 +275,7 @@ const progress = group => group.round * 4 + ['waiting', 'lobby', 'focus', 'done'
 function receiveGroup(id, data) {
   const known = state.groups.get(id);
   if (known && progress(data) < progress(known)) return; // 遅れて届いた古い記録
+  if (!known || progress(data) > progress(known)) state.checkGap = CHECK_WAIT_MS;
   state.groups.set(id, { id, ...data });
   if (id === state.groupId) {
     noticeViolation();
@@ -282,7 +292,8 @@ function receiveGroup(id, data) {
 // 画面が募集中のままになる。そこで、最新の記録を直接読んで比べ、遅れていたらつなぎ直す。
 
 async function reconnect() {
-  if (Date.now() - state.lastReconnect < RECONNECT_GAP_MS) return;
+  // 実行中のトランザクションがあると巻き込んで失敗させるので、そのときは次の機会にする
+  if (state.transactions > 0 || Date.now() - state.lastReconnect < RECONNECT_GAP_MS) return;
   state.lastReconnect = Date.now();
   console.warn('知らせが止まっているようなので、つなぎ直します');
   try {
@@ -290,9 +301,12 @@ async function reconnect() {
   } finally {
     await enableNetwork(db);
   }
+  syncGroupListeners(); // エラーで止まった見張りがあれば、もう一度始める
 }
 
 async function catchUp(id) {
+  if (state.checking) return; // 確かめている最中なら、重ねて読まない
+  state.checking = true;
   state.lastCheck = Date.now();
   try {
     const latest = await readFresh(groupRef(id));
@@ -306,6 +320,8 @@ async function catchUp(id) {
     await reconnect();
   } catch (error) {
     console.warn('最新の状態を確かめられませんでした', error);
+  } finally {
+    state.checking = false;
   }
 }
 
@@ -316,8 +332,10 @@ function checkConnection() {
   const group = currentGroup();
   if (!group) return;
   const waiting = sessionActive() || (group.phase === 'lobby' && !!me() && isReady(me()));
-  const interval = focusActive() ? CHECK_FOCUS_MS : CHECK_WAIT_MS;
+  const interval = focusActive() ? CHECK_FOCUS_MS : state.checkGap;
   if (!state.checkNow && !(waiting && Date.now() - state.lastCheck > interval)) return;
+  // 何も起きないまま待ち続けているときは、確かめる間隔を 5秒 → 10秒 → … → 60秒 とのばす
+  if (!state.checkNow && !focusActive()) state.checkGap = Math.min(state.checkGap * 2, CHECK_WAIT_MAX_MS);
   state.checkNow = false;
   catchUp(group.id);
 }
@@ -325,7 +343,16 @@ function checkConnection() {
 // サーバーにある最新の内容を読む。getDoc や getDocFromServer は、見張っている文書だと
 // 書き込み直後に手元の仮の内容（時刻が空）を返すことがあるので、トランザクションで読む
 function readFresh(ref) {
-  return runTransaction(db, async tx => (await tx.get(ref)).data());
+  return transact(async tx => (await tx.get(ref)).data());
+}
+
+async function transact(work) {
+  state.transactions++;
+  try {
+    return await runTransaction(db, work);
+  } finally {
+    state.transactions--;
+  }
 }
 
 // サーバーの時計とこのスマホの時計のずれを測る（全員のタイマーを同じ時刻に合わせるため）
@@ -461,6 +488,7 @@ document.addEventListener('visibilitychange', () => {
   }
   state.wakeLockFailed = false;
   state.checkNow = true; // 裏にいる間に通信が切れていることがある
+  state.checkGap = CHECK_WAIT_MS;
   syncWakeLock();
   render();
 });
@@ -470,8 +498,10 @@ function iWasAway(group) {
   const away = state.hidden;
   if (!away || away.groupId !== group.id) return false;
   if (group.phase === 'focus' && group.round === away.round) {
+    // 離脱した人を待っている間に離れていた分は数えない。数えるのは今のセットが始まった時刻から
+    const from = Math.max(away.at, group.startedAt.toMillis() - state.offset);
     const end = times(group).end - state.offset;
-    if (Math.min(away.backAt ?? Date.now(), end) - away.at > group.graceSec * 1000) return true;
+    if (Math.min(away.backAt ?? Date.now(), end) - from > group.graceSec * 1000) return true;
   }
   saveHidden(null);
   if (group.round === away.round) {
@@ -489,7 +519,9 @@ function findViolator(group, members) {
     const m = members.find(member => member.uid === uid);
     if (!m) return { uid, name: 'だれか', reason: 'lost', gone: true }; // グループを抜けた
     const away = uid !== state.uid && m.awayRound === group.round && m.awaySince;
-    if (away && until - m.awaySince.toMillis() > grace) return { uid, name: m.name, reason: 'away' };
+    // 待っている間に離れていた分は数えない（今のセットが始まってからの時間で比べる）
+    const awayFrom = away && Math.max(m.awaySince.toMillis(), group.startedAt.toMillis());
+    if (away && until - awayFrom > grace) return { uid, name: m.name, reason: 'away' };
     if (until - Math.max(start, m.lastSeen?.toMillis() ?? 0) > LOST_MS) return { uid, name: m.name, reason: 'lost' };
   }
   return null;
@@ -535,7 +567,7 @@ async function settle(groupId, work) {
 // 最新の記録を読み直してから、リセットか完走を書き込む。
 // 手元の情報が古いだけで他の人をアウトにしないためと、何人かが同時に書いても1回だけにするため。
 async function judge(group, selfAway) {
-  const settled = await runTransaction(db, async tx => {
+  const settled = await transact(async tx => {
     const ref = groupRef(group.id);
     const latest = (await tx.get(ref)).data();
     if (!latest || latest.phase !== 'focus' || latest.round !== group.round) return true;
@@ -573,7 +605,7 @@ async function judge(group, selfAway) {
 
 // 離脱した本人が戻ってきたので、全員のタイマーを最初から始める
 async function resumeAfterReturn(group) {
-  await runTransaction(db, async tx => {
+  await transact(async tx => {
     const ref = groupRef(group.id);
     const latest = (await tx.get(ref)).data();
     if (latest?.phase !== 'waiting' || latest.lastViolation.uid !== state.uid) return;
@@ -581,6 +613,16 @@ async function resumeAfterReturn(group) {
     tx.update(ref, waited > WAIT_LIMIT_MS ? { phase: 'lobby' } : { phase: 'focus', startedAt: serverTimestamp() });
   });
   return true;
+}
+
+// 猶予内に戻ったのに「離脱中」が残っていたら消す（戻った直後の書き込みが届かなかったとき）
+function clearLeftoverAway() {
+  const group = currentGroup();
+  const mine = me();
+  if (!focusActive() || document.hidden || state.hidden || state.judging || !mine) return;
+  if (mine.awayRound !== group.round || !mine.awaySince || Date.now() - state.lastAwayClear < 2000) return;
+  state.lastAwayClear = Date.now();
+  updateDoc(memberRef(group.id, state.uid), { awaySince: null }).catch(console.warn);
 }
 
 function heartbeat() {
@@ -643,7 +685,7 @@ async function moveGroup(group, fromPhase, update) {
   const ref = groupRef(group.id);
   const notMoved = latest => latest?.phase === fromPhase && latest.round === group.round;
   try {
-    await runTransaction(db, async tx => {
+    await transact(async tx => {
       if (!notMoved((await tx.get(ref)).data())) return;
       tx.update(ref, typeof update === 'function' ? await update(tx) : update);
     });
@@ -729,8 +771,12 @@ const actions = {
   },
   async copy() {
     const url = `${location.origin}${location.pathname}?join=${state.groupId}`;
-    await navigator.clipboard.writeText(url);
-    showBanner('招待リンクをコピーしました', 'info');
+    try {
+      await navigator.clipboard.writeText(url);
+      showBanner('招待リンクをコピーしました', 'info');
+    } catch {
+      showBanner(`コピーできませんでした。招待キーは ${state.groupId} です`);
+    }
   },
   async preset(button) {
     await changeSettings({ durationMin: Number(button.dataset.minutes) });
@@ -750,16 +796,18 @@ const actions = {
 };
 
 // 通信しないボタン。電波が悪くて前の操作が終わらないときも、すぐ動かす
-const LOCAL_ACTIONS = ['sheet', 'open', 'back'];
+const LOCAL_ACTIONS = ['sheet', 'open', 'back', 'copy'];
 let queued = null;        // 前の操作の通信中に押されたボタン（最後の1つだけ）
 
 // 通信中に押されたボタンは、終わってから動かす。同じボタンの連打は1回と数える
 async function run(action, element) {
   if (!actions[action]) return;
   if (LOCAL_ACTIONS.includes(action)) {
-    queued = null;
-    actions[action](element);
-    render();
+    if (action !== 'copy') queued = null; // 画面を移るなら、待っていた操作は取り消す
+    Promise.resolve(actions[action](element)).catch(error => {
+      console.error(error);
+      state.error = `エラー（${error.code || error.message}）`;
+    }).finally(render);
     return;
   }
   const key = JSON.stringify([action, { ...element?.dataset }, element?.value]);
@@ -769,6 +817,7 @@ async function run(action, element) {
   }
   state.busy = key;
   state.busySince = Date.now();
+  state.checkGap = CHECK_WAIT_MS;
   state.error = '';
   try {
     await actions[action](element);
@@ -784,6 +833,12 @@ async function run(action, element) {
   if (next && next.groupId === state.groupId) run(next.action, next.element);
 }
 
+// Wake Lock は、画面をさわった直後なら通りやすい。失敗していたら、さわったときにもう一度試す
+document.addEventListener('pointerdown', () => {
+  if (!state.wakeLockFailed) return;
+  state.wakeLockFailed = false;
+  syncWakeLock();
+});
 document.addEventListener('click', event => {
   const button = event.target.closest('[data-action]');
   if (button && !button.disabled) run(button.dataset.action, button);
@@ -867,8 +922,14 @@ function errorView() {
   return `<p class="error">${escapeHtml(state.error)}</p>`;
 }
 
+// LINEの中のブラウザは、Safari / Chrome と記録が別になる（あとで開くと別の人になる）
+function lineNotice() {
+  return IN_LINE ? '<p class="notice line-notice">LINEの中で開いています。右下（または右上）のメニューから Safari / Chrome で開くと、次からも同じ記録で使えます。</p>' : '';
+}
+
 function nameView() {
   return `
+    ${lineNotice()}
     <section class="welcome">
       ${grownTree(4)}
       <div class="welcome-body">
@@ -903,6 +964,7 @@ function homeView() {
       <h1>グループ</h1>
       <button class="pill" data-action="sheet" data-sheet="name" aria-label="名前を変える">${icon('user')}${escapeHtml(state.profile.name)}</button>
     </header>
+    ${lineNotice()}
     ${list ? `<div class="group-list">${list}</div>` : `
       <div class="empty">
         ${icon('seedling')}
@@ -1091,7 +1153,7 @@ function waitingView() {
       ${felledTree(growth)}
       <div class="soil-area">
         <p class="notice">${mine ? 'まもなく、新しい芽から始まります。' : `${name}${v.reason === 'lost' ? 'の通信が途切れました' : 'が画面を離れました'}。戻ってきたら、全員が芽からやり直します。`}</p>
-        <button class="secondary" data-action="stopWaiting">待たずに準備OK画面へ戻る</button>
+        ${isParticipant(group) ? '<button class="secondary" data-action="stopWaiting">待たずに準備OK画面へ戻る</button>' : ''}
         ${errorView()}
       </div>
     </div>`;
@@ -1154,7 +1216,7 @@ function updateClock() {
   if (wake) {
     wake.textContent = !isParticipant(group) ? ''
       : state.wakeLock ? 'スリープ防止: ON'
-      : state.wakeLockFailed ? 'スリープ防止: このブラウザでは使えません'
+      : state.wakeLockFailed ? 'スリープ防止が使えません。自動ロックで画面が消えると離脱になるので、自動ロックや低電力モードをオフにしてください'
       : 'スリープ防止: 準備中';
   }
 }
@@ -1164,6 +1226,7 @@ setInterval(() => {
   else updateClock();
   patrol();
   checkConnection();
+  clearLeftoverAway();
   heartbeat();
   syncWakeLock();
 }, 250);
