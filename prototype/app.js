@@ -183,17 +183,23 @@ function applyHash() {
   state.shownViolation = undefined; // 開いた時点で残っている古い記録は表示しない
   state.sheet = null;
   state.error = '';
+  state.checkGap = CHECK_WAIT_MS;
   membersListener?.();
   membersListener = null;
-  if (next) {
-    membersListener = onSnapshot(collection(db, 'groups', next, 'members'), snap => {
-      state.members = snap.docs
-        .map(d => ({ uid: d.id, ...d.data({ serverTimestamps: 'estimate' }) }))
-        .sort((a, b) => (a.joinedAt?.toMillis() ?? 0) - (b.joinedAt?.toMillis() ?? 0));
-      render();
-    }, onListenError);
-  }
+  if (next) listenMembers(next);
   render();
+}
+
+function listenMembers(id) {
+  membersListener = onSnapshot(collection(db, 'groups', id, 'members'), snap => {
+    state.members = snap.docs
+      .map(d => ({ uid: d.id, ...d.data({ serverTimestamps: 'estimate' }) }))
+      .sort((a, b) => (a.joinedAt?.toMillis() ?? 0) - (b.joinedAt?.toMillis() ?? 0));
+    render();
+  }, error => {
+    membersListener = null; // エラーで見張りは止まるので、つなぎ直したときに始め直す
+    onListenError(error);
+  });
 }
 window.addEventListener('hashchange', applyHash);
 
@@ -212,6 +218,7 @@ function openOngoingSession() {
 function clearInvite() {
   if (!params.has('join')) return;
   params.delete('join');
+  params.delete('openExternalBrowser');
   const query = params.toString();
   history.replaceState(null, '', location.pathname + (query ? `?${query}` : '') + location.hash);
 }
@@ -229,8 +236,10 @@ function openInvite() {
 
 // ---------- プロフィールとグループ一覧 ----------
 
+let profileListener = null;
+
 function listenProfile() {
-  onSnapshot(userRef(state.uid), snap => {
+  profileListener = onSnapshot(userRef(state.uid), snap => {
     state.profile = snap.exists() ? { groupIds: [], ...snap.data() } : null;
     syncGroupListeners();
     applyHash();
@@ -240,7 +249,10 @@ function listenProfile() {
       openInvite();
     }
     render();
-  }, onListenError);
+  }, error => {
+    profileListener = null;
+    onListenError(error);
+  });
 }
 let clockStarted = false;
 
@@ -301,7 +313,10 @@ async function reconnect() {
   } finally {
     await enableNetwork(db);
   }
-  syncGroupListeners(); // エラーで止まった見張りがあれば、もう一度始める
+  // エラーで止まった見張りがあれば、もう一度始める
+  if (!profileListener) listenProfile();
+  syncGroupListeners();
+  if (state.groupId && !membersListener) listenMembers(state.groupId);
 }
 
 async function catchUp(id) {
@@ -330,7 +345,7 @@ function checkConnection() {
   if (document.hidden) return;
   if (state.busy && Date.now() - state.busySince > STUCK_MS) reconnect().catch(console.warn);
   const group = currentGroup();
-  if (!group) return;
+  if (!group || state.checking) return;
   const waiting = sessionActive() || (group.phase === 'lobby' && !!me() && isReady(me()));
   const interval = focusActive() ? CHECK_FOCUS_MS : state.checkGap;
   if (!state.checkNow && !(waiting && Date.now() - state.lastCheck > interval)) return;
@@ -498,8 +513,8 @@ function iWasAway(group) {
   const away = state.hidden;
   if (!away || away.groupId !== group.id) return false;
   if (group.phase === 'focus' && group.round === away.round) {
-    // 離脱した人を待っている間に離れていた分は数えない。数えるのは今のセットが始まった時刻から
-    const from = Math.max(away.at, group.startedAt.toMillis() - state.offset);
+    // 離脱した人を待っている間に離れていた分は数えない。そのときは、カウントダウンが終わってから数える
+    const from = awayCountFrom(group, away.at + state.offset) - state.offset;
     const end = times(group).end - state.offset;
     if (Math.min(away.backAt ?? Date.now(), end) - from > group.graceSec * 1000) return true;
   }
@@ -508,6 +523,12 @@ function iWasAway(group) {
     updateDoc(memberRef(group.id, state.uid), { awaySince: null }).catch(console.error);
   }
   return false;
+}
+
+// 離れた時間をいつから数えるか（サーバーの時刻で）。今のセットが始まる前（離脱した人を待っている間）に
+// 離れていたなら、カウントダウンの3秒で戻ってこられるように、カウントダウンが終わってから数える
+function awayCountFrom(group, awayAt) {
+  return awayAt < group.startedAt.toMillis() ? times(group).start : awayAt;
 }
 
 // 参加者の中から、離脱した人を1人探す。終了時刻を過ぎていたら、終了時刻の時点で判定する
@@ -519,8 +540,7 @@ function findViolator(group, members) {
     const m = members.find(member => member.uid === uid);
     if (!m) return { uid, name: 'だれか', reason: 'lost', gone: true }; // グループを抜けた
     const away = uid !== state.uid && m.awayRound === group.round && m.awaySince;
-    // 待っている間に離れていた分は数えない（今のセットが始まってからの時間で比べる）
-    const awayFrom = away && Math.max(m.awaySince.toMillis(), group.startedAt.toMillis());
+    const awayFrom = away && awayCountFrom(group, m.awaySince.toMillis());
     if (away && until - awayFrom > grace) return { uid, name: m.name, reason: 'away' };
     if (until - Math.max(start, m.lastSeen?.toMillis() ?? 0) > LOST_MS) return { uid, name: m.name, reason: 'lost' };
   }
@@ -529,8 +549,17 @@ function findViolator(group, members) {
 
 // 画面を開いている人が見張り、離脱か終了に気づいたら判定する
 function patrol() {
+  if (document.hidden || !state.clockReady || state.judging || Date.now() < state.nextJudgeAt) return;
+  // 結果を記録する前に一覧へ戻っても、自分が参加して時間が終わったセットは記録する
+  for (const other of state.groups.values()) {
+    if (other.id === state.groupId || other.phase !== 'focus' || !other.startedAt || !isParticipant(other)) continue;
+    if (serverNow() - times(other).end > 1000 * (1 + other.participants.indexOf(state.uid))) {
+      settle(other.id, () => judge(other, false));
+      return;
+    }
+  }
   const group = currentGroup();
-  if (!group || document.hidden || !state.clockReady || state.judging || Date.now() < state.nextJudgeAt) return;
+  if (!group) return;
   const selfAway = iWasAway(group);
   if (group.phase === 'waiting' && group.lastViolation?.uid === state.uid) {
     settle(group.id, () => resumeAfterReturn(group));
@@ -615,11 +644,12 @@ async function resumeAfterReturn(group) {
   return true;
 }
 
-// 猶予内に戻ったのに「離脱中」が残っていたら消す（戻った直後の書き込みが届かなかったとき）
+// 画面を見ているのに「離脱中」が残っていたら消す（戻った直後の書き込みが届かなかったとき）。
+// 待っている間や募集中に残ったものも、次のセットで離脱扱いにならないよう消す
 function clearLeftoverAway() {
   const group = currentGroup();
   const mine = me();
-  if (!focusActive() || document.hidden || state.hidden || state.judging || !mine) return;
+  if (!group || document.hidden || state.hidden || state.judging || !mine) return;
   if (mine.awayRound !== group.round || !mine.awaySince || Date.now() - state.lastAwayClear < 2000) return;
   state.lastAwayClear = Date.now();
   updateDoc(memberRef(group.id, state.uid), { awaySince: null }).catch(console.warn);
@@ -770,7 +800,8 @@ const actions = {
     await leaveGroup();
   },
   async copy() {
-    const url = `${location.origin}${location.pathname}?join=${state.groupId}`;
+    // openExternalBrowser=1 を付けると、LINEでタップしたときに Safari / Chrome で開く
+    const url = `${location.origin}${location.pathname}?join=${state.groupId}&openExternalBrowser=1`;
     try {
       await navigator.clipboard.writeText(url);
       showBanner('招待リンクをコピーしました', 'info');
@@ -868,6 +899,7 @@ document.addEventListener('submit', event => {
 function viewKey() {
   return [state.profile === undefined ? 'loading' : state.profile ? 'ok' : 'new',
     state.groupId, stageOf(currentGroup()), state.sheet,
+    stageOf(currentGroup()) === 'waiting' && canStopWaiting(currentGroup()), // 5分たったらボタンを出す
     state.groupId ? '' : [...state.groups.values()].map(stageOf).join()].join(':');
 }
 
@@ -1136,6 +1168,12 @@ function focusView() {
     </div>`;
 }
 
+// 「待たずに戻る」を押せるか。参加者はいつでも、ほかのメンバーは5分たってから（ルールと同じ）
+function canStopWaiting(group) {
+  const at = group.lastViolation?.at;
+  return isParticipant(group) || (!!at && serverNow() - at.toMillis() > WAIT_LIMIT_MS + 2000);
+}
+
 function waitingView() {
   const group = currentGroup();
   const v = group.lastViolation;
@@ -1153,7 +1191,7 @@ function waitingView() {
       ${felledTree(growth)}
       <div class="soil-area">
         <p class="notice">${mine ? 'まもなく、新しい芽から始まります。' : `${name}${v.reason === 'lost' ? 'の通信が途切れました' : 'が画面を離れました'}。戻ってきたら、全員が芽からやり直します。`}</p>
-        ${isParticipant(group) ? '<button class="secondary" data-action="stopWaiting">待たずに準備OK画面へ戻る</button>' : ''}
+        ${canStopWaiting(group) ? '<button class="secondary" data-action="stopWaiting">待たずに準備OK画面へ戻る</button>' : ''}
         ${errorView()}
       </div>
     </div>`;

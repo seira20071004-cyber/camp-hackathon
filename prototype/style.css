@@ -343,7 +343,7 @@ form .primary { margin-top: 16px; }
 .felled { transform-origin: 160px 250px; transform: rotate(80deg); animation: fell 1.5s cubic-bezier(0.6, 0, 0.9, 0.5) 0.5s backwards; }
 .felled .sway { animation: none; }
 .axe { animation: chop 0.5s ease-in backwards; transform-box: fill-box; }
-.falling { animation: falling 4.5s linear infinite backwards; }
+.falling { animation: falling 4.5s linear infinite backwards; transform-box: fill-box; transform-origin: center; }
 
 @keyframes sway { from { transform: rotate(-1.2deg); } to { transform: rotate(1.2deg); } }
 @keyframes fell { from { transform: rotate(0); } 85% { transform: rotate(80deg); } 93% { transform: rotate(76deg); } to { transform: rotate(80deg); } }
@@ -371,4 +371,4 @@ form .primary { margin-top: 16px; }
 }
 
 /* LINEの中で開いたときの案内 */
-.line-notice { margin: 12px 16px 0; padding: 10px 14px; border-radius: 14px; background: var(--surface); font-size: 0.8125rem; text-align: left; }
+.line-notice { margin: 12px 0 0; padding: 10px 14px; border-radius: 14px; background: var(--surface); font-size: 0.8125rem; text-align: left; }
