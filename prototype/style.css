@@ -372,3 +372,8 @@ form .primary { margin-top: 16px; }
 
 /* LINEの中で開いたときの案内 */
 .line-notice { margin: 12px 0 0; padding: 10px 14px; border-radius: 14px; background: var(--surface); font-size: 0.8125rem; text-align: left; }
+
+/* 取り消せない操作のボタン（グループを抜ける） */
+.primary.danger { background: var(--danger); color: var(--on-danger); box-shadow: 0 4px 0 color-mix(in srgb, var(--danger) 65%, black); }
+.primary.danger:active:not(:disabled) { box-shadow: 0 0 0 transparent; }
+.sheet-text { color: var(--muted); }

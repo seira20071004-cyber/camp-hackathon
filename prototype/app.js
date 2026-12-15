@@ -1,4 +1,4 @@
-// 連帯責任タイマー 試作版
+// 連帯責任タイマー
 //
 // 画面の流れ（チームで決めたもの）
 //   グループ一覧 →（右下の＋で作成 / 招待キーで参加）→ グループの募集画面
@@ -173,7 +173,7 @@ function applyHash() {
   // 集中中は、アプリの中でも一覧に戻れない
   if (state.groupId && next !== state.groupId && sessionActive()) {
     location.hash = `#g=${state.groupId}`;
-    showBanner('集中中はグループから出られません');
+    showBanner('木が育つまでグループから出られません');
     return;
   }
   if (next === state.groupId) return;
@@ -443,7 +443,7 @@ async function joinGroup(id) {
 
 async function leaveGroup() {
   const id = state.groupId;
-  if (sessionActive()) throw new UserError('集中中はグループから出られません。');
+  if (sessionActive()) throw new UserError('木が育つまでグループから出られません。');
   // 先に画面を閉じて、メンバー一覧の読み取りを止めてから抜ける
   openGroup(null);
   applyHash();
@@ -796,7 +796,7 @@ const actions = {
     await moveGroup(currentGroup(), 'waiting', { phase: 'lobby' });
   },
   async leave() {
-    if (!confirm('このグループから抜けますか？')) return;
+    state.sheet = null;
     await leaveGroup();
   },
   async copy() {
@@ -969,7 +969,7 @@ function nameView() {
         <p>友達と1本の木を育てながら集中。<br>だれか1人でも画面を離れたら、木は切り倒されます。</p>
         <form data-submit="saveName">
           <label for="name">あなたの名前</label>
-          <input id="name" maxlength="20" placeholder="例: はる" autocomplete="nickname">
+          <input id="name" maxlength="20" placeholder="例: たろう" autocomplete="nickname">
           <button class="primary">はじめる</button>
         </form>
         ${errorView()}
@@ -983,7 +983,7 @@ function homeView() {
     <button class="group-card" data-action="open" data-id="${escapeHtml(group.id)}">
       <span class="group-top">
         <span class="group-name">${escapeHtml(group.name)}</span>
-        ${ONGOING.includes(stageOf(group)) ? '<span class="chip live">集中中</span>' : ''}
+        ${ONGOING.includes(stageOf(group)) ? '<span class="chip live">育成中</span>' : ''}
         ${icon('chevron-right')}
       </span>
       ${forest(group.sessionCount)}
@@ -1031,6 +1031,10 @@ function sheetView() {
                placeholder="K7QX2M" value="${escapeHtml(invited)}">
         <button class="primary">参加する</button>
       </form>`],
+    leave: ['グループを抜ける', `
+      <p class="sheet-text">「${escapeHtml(currentGroup()?.name)}」から抜けますか？<br>招待キーがあれば、また参加できます。</p>
+      <button class="primary danger" data-action="leave">${icon('logout')}抜ける</button>
+      <button class="secondary" data-action="sheet">やめる</button>`],
     name: ['名前を変える', `
       <form data-submit="saveName">
         <label for="name">あなたの名前</label>
@@ -1128,7 +1132,7 @@ function lobbyView() {
         <button class="secondary" data-action="copy">${icon('copy')}リンクをコピー</button>
       </div>
     </section>
-    <button class="quiet-danger" data-action="leave">${icon('logout')}このグループを抜ける</button>
+    <button class="quiet-danger" data-action="sheet" data-sheet="leave">${icon('logout')}このグループを抜ける</button>
 
     <div class="action-bar">
       ${errorView()}
@@ -1139,7 +1143,8 @@ function lobbyView() {
         </div>` : `
         <button class="primary" data-action="ready" ${me() ? '' : 'disabled'}>${me() ? `${icon('check')}今回参加する（準備OK）` : '読み込み中…'}</button>`}
       <p class="hint">準備OKの人だけで始まり、途中参加はできません</p>
-    </div>`;
+    </div>
+    ${sheetView()}`;
 }
 
 function focusView() {
@@ -1148,7 +1153,7 @@ function focusView() {
   const v = group.lastViolation;
   const tags = state.members.filter(m => group.participants.includes(m.uid)).map(m => {
     const away = m.awayRound === group.round && m.awaySince;
-    return nameTag(m, away ? 'away' : 'ok', away ? '離脱中！' : '集中中');
+    return nameTag(m, away ? 'away' : 'ok', away ? '離脱中！' : '育て中');
   }).join('');
   return `
     <div class="landscape">
@@ -1159,7 +1164,7 @@ function focusView() {
       </div>
       ${growingTree({ stump: !!v && v.round === group.round - 1 })}
       <div class="soil-area">
-        ${participant ? '' : '<p class="notice">いま集中中です。終わるまで途中から参加できません。</p>'}
+        ${participant ? '' : '<p class="notice">いま木を育てています。終わるまで途中から参加できません。</p>'}
         <ul class="tags">${tags}</ul>
         <p class="summary">${escapeHtml(settingsSummary(group))}</p>
         <p class="summary" id="wakelock"></p>
@@ -1222,8 +1227,10 @@ function resultView() {
     </div>`;
 }
 
+// いちばん下の余白。PCで2人分を試すとき（?u=...）だけ、だれとして動いているかを出す
 function debugView() {
-  return `<p class="debug">試作版${testUser ? ` / テストユーザー ${escapeHtml(testUser)}` : ''}${state.uid ? ` / id ${escapeHtml(state.uid.slice(0, 6))}` : ''}</p>`;
+  const text = testUser ? `テストユーザー ${escapeHtml(testUser)}${state.uid ? ` / id ${escapeHtml(state.uid.slice(0, 6))}` : ''}` : '';
+  return `<p class="debug">${text}</p>`;
 }
 
 // 毎回画面全体を書き換えず、時計の部分だけ更新する
@@ -1246,7 +1253,7 @@ function updateClock() {
       const left = Math.max(0, Math.ceil((end - now) / 1000));
       timer.textContent = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`;
     } else {
-      timer.textContent = '集中中';
+      timer.textContent = '育成中';
       timer.classList.add('quiet');
     }
   }
