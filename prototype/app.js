@@ -66,7 +66,7 @@ const state = {
   clockReady: false,      // サーバーとの時計合わせが終わったか
   shownViolation: null,
   pendingBanner: null,    // 画面を離れている間に出すはずだった警告
-  testOpen: false,        // 「テスト用の設定」を開いているか
+  testOpen: false,        // 「くわしい設定」を開いているか
   wakeLock: null,
   wakeLockPending: false,
   wakeLockFailed: false,
@@ -878,7 +878,7 @@ document.addEventListener('change', event => {
   const input = event.target.closest('[data-setting]');
   if (input) run('setting', input);
 });
-// 「テスト用の設定」を開いたかどうかを覚えておく（toggle は親に伝わらないので capture で受ける）
+// 「くわしい設定」を開いたかどうかを覚えておく（toggle は親に伝わらないので capture で受ける）
 document.addEventListener('toggle', event => {
   if (event.target.matches?.('.test-settings')) state.testOpen = event.target.open;
 }, true);
@@ -1106,7 +1106,7 @@ function lobbyView() {
         <i class="switch"></i>
       </button>
       <details class="test-settings" ${state.testOpen ? 'open' : ''}>
-        <summary>${icon('adjustments-horizontal')}テスト用の設定</summary>
+        <summary>${icon('adjustments-horizontal')}くわしい設定</summary>
         <div class="settings">
           <div>
             <label for="s-grace">猶予</label>
